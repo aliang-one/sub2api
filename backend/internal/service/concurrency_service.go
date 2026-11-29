@@ -36,6 +36,9 @@ type ConcurrencyCache interface {
 	// 作用域批量负载查询：每个 scope 一次 Redis 读取，共享组账号共享同一份计数。
 	GetScopedLoadBatch(ctx context.Context, reqs []ScopedConcurrencyRequest) (map[string]*AccountLoadInfo, error)
 
+	// 作用域批量槽位计数（共享并发展示用）：scopes[accountID]=scope，返回 accountID→计数。
+	GetScopedConcurrencyBatch(ctx context.Context, scopes map[int64]string) (map[int64]int, error)
+
 	// 账号等待队列（账号级）
 	IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error)
 	DecrementAccountWaitCount(ctx context.Context, accountID int64) error
@@ -925,4 +928,25 @@ func (s *ConcurrencyService) GetAccountConcurrencyBatch(ctx context.Context, acc
 	defer cancel()
 
 	return s.cache.GetAccountConcurrencyBatch(redisCtx, accountIDs)
+}
+
+// GetScopedConcurrencyBatch 批量获取作用域槽位计数（共享并发展示用）。
+// scopes[accountID] = "account:{id}" 或 "shared:{group}"；同组账号返回相同的共享计数。
+// maxConcurrency 参数保留接口兼容性（当前 ZCARD 不需要分母）。
+func (s *ConcurrencyService) GetScopedConcurrencyBatch(ctx context.Context, scopes map[int64]string, _ map[int64]int) (map[int64]int, error) {
+	if len(scopes) == 0 {
+		return map[int64]int{}, nil
+	}
+	if s.cache == nil {
+		result := make(map[int64]int, len(scopes))
+		for accountID := range scopes {
+			result[accountID] = 0
+		}
+		return result, nil
+	}
+
+	redisCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	return s.cache.GetScopedConcurrencyBatch(redisCtx, scopes)
 }

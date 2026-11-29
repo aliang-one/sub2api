@@ -815,6 +815,51 @@ func (c *concurrencyCache) GetAccountConcurrencyBatch(ctx context.Context, accou
 	return result, nil
 }
 
+// GetScopedConcurrencyBatch 批量读取作用域槽位计数（共享并发展示用）。
+// scopes[accountID] 形如 "account:{id}" 或 "shared:{group}"；清理过期成员后对每个唯一
+// 作用域只发一次 ZCARD，同组账号共享同一份计数。
+func (c *concurrencyCache) GetScopedConcurrencyBatch(ctx context.Context, scopes map[int64]string) (map[int64]int, error) {
+	if len(scopes) == 0 {
+		return map[int64]int{}, nil
+	}
+
+	now, err := c.rdb.Time(ctx).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redis TIME: %w", err)
+	}
+	cutoffTime := now.Unix() - int64(c.slotTTLSeconds)
+
+	// 按 scope 去重，同一共享组的所有账号只发一次 ZCARD。
+	pipe := c.rdb.Pipeline()
+	zcardByScope := make(map[string]*redis.IntCmd)
+	for _, scope := range scopes {
+		slotKey := scopedSlotKey(scope)
+		if slotKey == "" {
+			continue
+		}
+		if cmd, ok := zcardByScope[scope]; ok {
+			_ = cmd
+			continue
+		}
+		pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
+		zcardByScope[scope] = pipe.ZCard(ctx, slotKey)
+	}
+
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, fmt.Errorf("pipeline exec: %w", err)
+	}
+
+	result := make(map[int64]int, len(scopes))
+	for accountID, scope := range scopes {
+		if cmd, ok := zcardByScope[scope]; ok {
+			result[accountID] = int(cmd.Val())
+		} else {
+			result[accountID] = 0
+		}
+	}
+	return result, nil
+}
+
 // User slot operations
 
 func (c *concurrencyCache) AcquireUserSlot(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {

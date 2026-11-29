@@ -700,10 +700,19 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 	}
 
-	// Get current concurrency counts for all accounts
-	accountIDs := make([]int64, len(accounts))
-	for i, acc := range accounts {
-		accountIDs[i] = acc.ID
+	// 并发计数按作用域拆分：独立账号读 concurrency:account:{id}，
+	// 共享并发账号读组键 concurrency:shared:{group}，否则共享组账号恒显示 0。
+	plainAccountIDs := make([]int64, 0, len(accounts))
+	sharedScopes := make(map[int64]string)
+	sharedScopeLimits := make(map[int64]int)
+	for i := range accounts {
+		acc := &accounts[i]
+		if acc.IsSharedConcurrencyEnabled() {
+			sharedScopes[acc.ID] = acc.SlotScope()
+			sharedScopeLimits[acc.ID] = acc.SlotMaxConcurrency()
+		} else {
+			plainAccountIDs = append(plainAccountIDs, acc.ID)
+		}
 	}
 
 	concurrencyCounts := make(map[int64]int)
@@ -725,10 +734,20 @@ func (h *AccountHandler) List(c *gin.Context) {
 		schedulerScores, schedulerGroupScores = h.buildOpenAIAccountSchedulerScores(c.Request.Context(), accounts, schedulerFilterPool)
 	}
 
-	// 始终获取并发数（Redis ZCARD，极低开销）
+	// 始终获取并发数（Redis ZCARD，极低开销）；独立账号走批量查询，
+	// 共享并发账号走作用域查询（读组键），两类都失败时保持全 0 降级。
 	if h.concurrencyService != nil {
-		if cc, ccErr := h.concurrencyService.GetAccountConcurrencyBatch(c.Request.Context(), accountIDs); ccErr == nil && cc != nil {
-			concurrencyCounts = cc
+		if cc, ccErr := h.concurrencyService.GetAccountConcurrencyBatch(c.Request.Context(), plainAccountIDs); ccErr == nil && cc != nil {
+			for id, count := range cc {
+				concurrencyCounts[id] = count
+			}
+		}
+		if len(sharedScopes) > 0 {
+			if sharedCounts, scErr := h.concurrencyService.GetScopedConcurrencyBatch(c.Request.Context(), sharedScopes, sharedScopeLimits); scErr == nil && sharedCounts != nil {
+				for id, count := range sharedCounts {
+					concurrencyCounts[id] = count
+				}
+			}
 		}
 	}
 

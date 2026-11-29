@@ -66,6 +66,10 @@ func (s *helperConcurrencyCacheStub) GetScopedLoadBatch(_ context.Context, _ []s
 	return map[string]*service.AccountLoadInfo{}, nil
 }
 
+func (s *helperConcurrencyCacheStub) GetScopedConcurrencyBatch(_ context.Context, _ map[int64]string) (map[int64]int, error) {
+	return map[int64]int{}, nil
+}
+
 func (s *helperConcurrencyCacheStub) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
 	return 0, nil
 }

@@ -44,6 +44,10 @@ func (m *concurrencyCacheMock) GetScopedLoadBatch(_ context.Context, _ []service
 	return map[string]*service.AccountLoadInfo{}, nil
 }
 
+func (m *concurrencyCacheMock) GetScopedConcurrencyBatch(_ context.Context, _ map[int64]string) (map[int64]int, error) {
+	return map[int64]int{}, nil
+}
+
 func (m *concurrencyCacheMock) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
 	return 0, nil
 }
