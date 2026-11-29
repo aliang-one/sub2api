@@ -5,6 +5,8 @@ package service
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -2125,6 +2127,37 @@ func (m *mockConcurrencyCache) AcquireAccountSlot(ctx context.Context, accountID
 
 func (m *mockConcurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int64, requestID string) error {
 	return nil
+}
+
+func (m *mockConcurrencyCache) AcquireAccountSlotScoped(_ context.Context, _ string, _ int, _ string) (bool, error) {
+	return true, nil
+}
+
+func (m *mockConcurrencyCache) ReleaseAccountSlotScoped(_ context.Context, _ string, _ string) error {
+	return nil
+}
+
+func (m *mockConcurrencyCache) GetScopedLoadBatch(_ context.Context, reqs []ScopedConcurrencyRequest) (map[string]*AccountLoadInfo, error) {
+	m.loadBatchCalls++
+	if m.loadBatchErr != nil {
+		return nil, m.loadBatchErr
+	}
+	result := make(map[string]*AccountLoadInfo, len(reqs))
+	// scope 形如 "account:{id}" 或 "shared:{group}"；从 id 提取账号 ID 以复用 m.loadMap。
+	for _, r := range reqs {
+		loadRate := 0
+		if m.loadMap != nil {
+			if scopeID, ok := strings.CutPrefix(r.Scope, "account:"); ok {
+				if id, err := strconv.ParseInt(scopeID, 10, 64); err == nil {
+					if load, ok := m.loadMap[id]; ok && load != nil {
+						loadRate = load.LoadRate
+					}
+				}
+			}
+		}
+		result[r.Scope] = &AccountLoadInfo{LoadRate: loadRate}
+	}
+	return result, nil
 }
 
 func (m *mockConcurrencyCache) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {

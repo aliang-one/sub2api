@@ -264,6 +264,32 @@ func (h *ConcurrencyHelper) TryAcquireAccountSlot(ctx context.Context, accountID
 	return result.ReleaseFunc, true, nil
 }
 
+// tryAcquireAccountSlotScoped 是 TryAcquireAccountSlot 的共享并发感知包装：
+// slotScope 非空（形如 "shared:{group}"）时按作用域键抢槽，否则退回按 accountID 的原有路径。
+func tryAcquireAccountSlotScoped(ctx context.Context, h *ConcurrencyHelper, account *service.Account, slotScope string, maxConcurrency int) (func(), bool, error) {
+	if h == nil {
+		return nil, false, fmt.Errorf("concurrency helper is nil")
+	}
+	scope := slotScope
+	if scope == "" && account != nil {
+		scope = account.SlotScope()
+	}
+	if strings.HasPrefix(scope, "shared:") {
+		result, err := h.concurrencyService.AcquireAccountSlotScoped(ctx, scope, maxConcurrency)
+		if err != nil {
+			return nil, false, err
+		}
+		if !result.Acquired {
+			return nil, false, nil
+		}
+		return result.ReleaseFunc, true, nil
+	}
+	if account != nil {
+		return h.TryAcquireAccountSlot(ctx, account.ID, maxConcurrency)
+	}
+	return nil, false, fmt.Errorf("account is nil")
+}
+
 // AcquireUserSlotWithWait acquires a user concurrency slot, waiting if necessary.
 // For streaming requests, sends ping events during the wait.
 // streamStarted is updated if streaming response has begun.
@@ -358,13 +384,22 @@ func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string,
 }
 
 // waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
-func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
+// slotScope 非空时按作用域抢槽（共享并发组）；否则按 slotType+id 的原有路径。
+func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool, slotScope ...string) (func(), error) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
+
+	scope := ""
+	if len(slotScope) > 0 {
+		scope = slotScope[0]
+	}
 
 	acquireSlot := func() (*service.AcquireResult, error) {
 		if slotType == "user" {
 			return h.concurrencyService.AcquireUserSlot(ctx, id, maxConcurrency)
+		}
+		if scope != "" {
+			return h.concurrencyService.AcquireAccountSlotScoped(ctx, scope, maxConcurrency)
 		}
 		return h.concurrencyService.AcquireAccountSlot(ctx, id, maxConcurrency)
 	}
@@ -447,8 +482,9 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 }
 
 // AcquireAccountSlotWithWaitTimeout acquires an account slot with a custom timeout (keeps SSE ping).
-func (h *ConcurrencyHelper) AcquireAccountSlotWithWaitTimeout(c *gin.Context, accountID int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool) (func(), error) {
-	return h.waitForSlotWithPingTimeout(c, "account", accountID, maxConcurrency, timeout, isStream, streamStarted, true)
+// slotScope 可选：传入共享并发作用域（如 "shared:pool-a"）时按共享键抢槽。
+func (h *ConcurrencyHelper) AcquireAccountSlotWithWaitTimeout(c *gin.Context, accountID int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, slotScope ...string) (func(), error) {
+	return h.waitForSlotWithPingTimeout(c, "account", accountID, maxConcurrency, timeout, isStream, streamStarted, true, slotScope...)
 }
 
 // nextBackoff 计算下一次退避时间

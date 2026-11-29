@@ -1936,7 +1936,22 @@
         <div>
           <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
           <input v-model.number="form.concurrency" type="number" min="1" class="input"
+            :disabled="sharedConcurrencyEnabled"
+            :class="{ 'opacity-50 cursor-not-allowed': sharedConcurrencyEnabled }"
             @input="form.concurrency = Math.max(1, form.concurrency || 1)" />
+          <label class="mt-2 flex cursor-pointer items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+            <input v-model="sharedConcurrencyEnabled" type="checkbox" class="h-3.5 w-3.5" />
+            <span>{{ t('admin.accounts.sharedConcurrency.enable') }}</span>
+          </label>
+        </div>
+        <div v-if="sharedConcurrencyEnabled" class="col-span-2 lg:col-span-1">
+          <label class="input-label">{{ t('admin.accounts.sharedConcurrency.group') }}</label>
+          <input v-model="sharedConcurrencyGroup" type="text" class="input"
+            :placeholder="t('admin.accounts.sharedConcurrency.groupPlaceholder')" />
+          <label class="input-label mt-2">{{ t('admin.accounts.sharedConcurrency.limit') }}</label>
+          <input v-model.number="sharedConcurrencyLimit" type="number" min="1" class="input"
+            @input="sharedConcurrencyLimit = Math.max(1, Math.floor(sharedConcurrencyLimit || 1))" />
+          <p class="input-hint">{{ t('admin.accounts.sharedConcurrency.hint') }}</p>
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.loadFactor') }}</label>
@@ -4146,6 +4161,11 @@ const mixedChannelWarningRawMessage = ref('')
 const mixedChannelWarningAction = ref<(() => Promise<void>) | null>(null)
 const antigravityMixedChannelConfirmed = ref(false)
 
+// Shared concurrency state (所有平台通用)
+const sharedConcurrencyEnabled = ref(false)
+const sharedConcurrencyGroup = ref('')
+const sharedConcurrencyLimit = ref<number | null>(null)
+
 // Quota control state (Anthropic OAuth/SetupToken only)
 const windowCostEnabled = ref(false)
 const windowCostLimit = ref<number | null>(null)
@@ -4638,6 +4658,16 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     : 'active'
   form.group_ids = newAccount.group_ids || []
   form.expires_at = newAccount.expires_at ?? null
+
+  // Shared concurrency (extra 字段，所有平台通用)
+  {
+    const extra = (newAccount.extra as Record<string, unknown>) || {}
+    const group = typeof extra.shared_concurrency_group === 'string' ? extra.shared_concurrency_group.trim() : ''
+    const limit = Number(extra.shared_concurrency_limit)
+    sharedConcurrencyEnabled.value = group !== '' && Number.isFinite(limit) && limit > 0
+    sharedConcurrencyGroup.value = sharedConcurrencyEnabled.value ? group : ''
+    sharedConcurrencyLimit.value = sharedConcurrencyEnabled.value ? limit : null
+  }
 
   // Load intercept warmup requests setting (applies to all account types)
   const credentials = newAccount.credentials as Record<string, unknown> | undefined
@@ -6355,6 +6385,22 @@ const handleSubmit = async () => {
         }
       }
 
+      updatePayload.extra = newExtra
+    }
+
+    // Shared concurrency (extra 字段，所有平台通用)
+    {
+      const currentExtra = (updatePayload.extra as Record<string, unknown>) ||
+        (props.account.extra as Record<string, unknown>) || {}
+      const newExtra: Record<string, unknown> = { ...currentExtra }
+      if (sharedConcurrencyEnabled.value && sharedConcurrencyGroup.value.trim() &&
+          sharedConcurrencyLimit.value != null && sharedConcurrencyLimit.value > 0) {
+        newExtra.shared_concurrency_group = sharedConcurrencyGroup.value.trim()
+        newExtra.shared_concurrency_limit = Math.floor(sharedConcurrencyLimit.value)
+      } else {
+        delete newExtra.shared_concurrency_group
+        delete newExtra.shared_concurrency_limit
+      }
       updatePayload.extra = newExtra
     }
 

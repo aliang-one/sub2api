@@ -32,6 +32,18 @@ func (m *concurrencyCacheMock) ReleaseAccountSlot(ctx context.Context, accountID
 	return nil
 }
 
+func (m *concurrencyCacheMock) AcquireAccountSlotScoped(_ context.Context, _ string, _ int, _ string) (bool, error) {
+	return true, nil
+}
+
+func (m *concurrencyCacheMock) ReleaseAccountSlotScoped(_ context.Context, _ string, _ string) error {
+	return nil
+}
+
+func (m *concurrencyCacheMock) GetScopedLoadBatch(_ context.Context, _ []service.ScopedConcurrencyRequest) (map[string]*service.AccountLoadInfo, error) {
+	return map[string]*service.AccountLoadInfo{}, nil
+}
+
 func (m *concurrencyCacheMock) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
 	return 0, nil
 }

@@ -1530,6 +1530,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"quota_weekly_reset_day",
 		"quota_weekly_reset_hour",
 		"quota_reset_timezone",
+		"shared_concurrency_group",
+		"shared_concurrency_limit",
 		"mixed_scheduling",
 		"window_cost_limit",
 		"window_cost_sticky_reserve",

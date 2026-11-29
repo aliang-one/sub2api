@@ -54,6 +54,18 @@ func (s *helperConcurrencyCacheStub) ReleaseAccountSlot(ctx context.Context, acc
 	return nil
 }
 
+func (s *helperConcurrencyCacheStub) AcquireAccountSlotScoped(_ context.Context, _ string, _ int, _ string) (bool, error) {
+	return true, nil
+}
+
+func (s *helperConcurrencyCacheStub) ReleaseAccountSlotScoped(_ context.Context, _ string, _ string) error {
+	return nil
+}
+
+func (s *helperConcurrencyCacheStub) GetScopedLoadBatch(_ context.Context, _ []service.ScopedConcurrencyRequest) (map[string]*service.AccountLoadInfo, error) {
+	return map[string]*service.AccountLoadInfo{}, nil
+}
+
 func (s *helperConcurrencyCacheStub) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
 	return 0, nil
 }

@@ -191,6 +191,90 @@ func (a *Account) EffectiveLoadFactor() int {
 	return 1
 }
 
+// sharedConcurrencyExtraGroup / sharedConcurrencyExtraLimit 是共享并发在 accounts.extra 中的键。
+// 同一组账号共享同一个组名与上限：抢槽不再落在各自的 concurrency:account:{id} 键上，
+// 而是落在共享键 concurrency:shared:{group} 上，总和不超过 limit。
+const (
+	sharedConcurrencyExtraGroup = "shared_concurrency_group"
+	sharedConcurrencyExtraLimit = "shared_concurrency_limit"
+)
+
+// SharedConcurrencyGroup 返回账号的共享并发组名；空字符串表示未启用共享并发。
+func (a *Account) SharedConcurrencyGroup() string {
+	if a == nil || len(a.Extra) == 0 {
+		return ""
+	}
+	raw, ok := a.Extra[sharedConcurrencyExtraGroup]
+	if !ok {
+		return ""
+	}
+	group, _ := raw.(string)
+	return strings.TrimSpace(group)
+}
+
+// SharedConcurrencyLimit 返回共享并发上限；未启用或配置非法时返回 0。
+func (a *Account) SharedConcurrencyLimit() int {
+	if a == nil || len(a.Extra) == 0 {
+		return 0
+	}
+	raw, ok := a.Extra[sharedConcurrencyExtraLimit]
+	if !ok {
+		return 0
+	}
+	switch v := raw.(type) {
+	case float64:
+		if v > 0 {
+			return int(v)
+		}
+	case int:
+		if v > 0 {
+			return v
+		}
+	case int64:
+		if v > 0 {
+			return int(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 {
+			return int(n)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// IsSharedConcurrencyEnabled 表示该账号启用共享并发且配置完整（组名 + 正数上限）。
+func (a *Account) IsSharedConcurrencyEnabled() bool {
+	return a.SharedConcurrencyGroup() != "" && a.SharedConcurrencyLimit() > 0
+}
+
+// SlotScope 返回该账号抢并发槽位时使用的作用域与上限。
+// 启用共享并发时所有组内账号共用 "shared:{group}"，否则用各自的 "account:{id}"。
+func (a *Account) SlotScope() string {
+	if a == nil {
+		return ""
+	}
+	if a.IsSharedConcurrencyEnabled() {
+		return "shared:" + a.SharedConcurrencyGroup()
+	}
+	return "account:" + strconv.FormatInt(a.ID, 10)
+}
+
+// SlotMaxConcurrency 返回该账号抢槽时使用的并发上限：
+// 共享并发模式用共享 limit，独立模式用自身 Concurrency。
+func (a *Account) SlotMaxConcurrency() int {
+	if a == nil {
+		return 0
+	}
+	if a.IsSharedConcurrencyEnabled() {
+		return a.SharedConcurrencyLimit()
+	}
+	return a.Concurrency
+}
+
 func (a *Account) IsSchedulable() bool {
 	if !a.IsActive() || !a.Schedulable {
 		return false

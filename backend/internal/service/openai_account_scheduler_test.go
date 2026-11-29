@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -118,6 +119,47 @@ func (c schedulerTestConcurrencyCache) ReleaseAccountSlot(ctx context.Context, a
 		*c.releasedIDs = append(*c.releasedIDs, accountID)
 	}
 	return nil
+}
+
+func (c schedulerTestConcurrencyCache) AcquireAccountSlotScoped(_ context.Context, scope string, _ int, _ string) (bool, error) {
+	// 共享 scope（shared:{group}）无 per-account 语义；独立 scope 复用 acquireResults（键为账号 ID）。
+	if scopeID, ok := strings.CutPrefix(scope, "account:"); ok {
+		if id, err := strconv.ParseInt(scopeID, 10, 64); err == nil {
+			if c.acquireResults != nil {
+				if result, ok := c.acquireResults[id]; ok {
+					return result, nil
+				}
+			}
+		}
+	}
+	return true, nil
+}
+
+func (c schedulerTestConcurrencyCache) ReleaseAccountSlotScoped(_ context.Context, _ string, _ string) error {
+	return nil
+}
+
+func (c schedulerTestConcurrencyCache) GetScopedLoadBatch(_ context.Context, reqs []ScopedConcurrencyRequest) (map[string]*AccountLoadInfo, error) {
+	if c.loadBatchErr != nil {
+		return nil, c.loadBatchErr
+	}
+	out := make(map[string]*AccountLoadInfo, len(reqs))
+	// scope 形如 "account:{id}" 或 "shared:{group}"；从 id 提取账号 ID 以复用 c.loadMap。
+	for _, r := range reqs {
+		info := &AccountLoadInfo{LoadRate: 0}
+		if c.loadMap != nil {
+			if scopeID, ok := strings.CutPrefix(r.Scope, "account:"); ok {
+				if id, err := strconv.ParseInt(scopeID, 10, 64); err == nil {
+					if load, ok := c.loadMap[id]; ok && load != nil {
+						copied := *load
+						info = &copied
+					}
+				}
+			}
+		}
+		out[r.Scope] = info
+	}
+	return out, nil
 }
 
 func (c schedulerTestConcurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {

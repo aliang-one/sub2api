@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -28,6 +29,8 @@ const (
 	accountSlotKeyPrefix = "concurrency:account:"
 	// 格式: concurrency:user:{userID}
 	userSlotKeyPrefix = "concurrency:user:"
+	// 格式: concurrency:shared:{group}（共享并发组，多账号共用同一槽位键）
+	sharedSlotKeyPrefix = "concurrency:shared:"
 	// 格式: concurrency:api_key:{apiKeyID}
 	apiKeySlotKeyPrefix      = "concurrency:api_key:"
 	liveAccountSlotKeyPrefix = "concurrency:live:account:"
@@ -50,6 +53,9 @@ const (
 	// member 是账号/用户 ID，score 是“预计仍需关注到”的 Redis Unix 秒时间戳。
 	accountActiveIndexKey = "concurrency:account:active_index" // ZSET member=accountID, score=expireAtUnixSeconds
 	userActiveIndexKey    = "concurrency:user:active_index"    // ZSET member=userID, score=expireAtUnixSeconds
+	// 共享并发组的活跃索引：member 固定为 0（共享组无 int64 ID），
+	// score 表示"仍有活跃共享槽位"的过期时间；后台清理据此决定是否扫描共享键。
+	sharedActiveIndexKey = "concurrency:shared:active_index"
 
 	// 后台清理只按批处理索引候选，避免单次任务占用 Redis 太久。
 	activeIndexCleanupBatchSize  = 1000
@@ -650,6 +656,112 @@ func (c *concurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int
 	// 释放后用真实负载刷新索引；若没有槽位和等待计数，会移除索引 member。
 	c.refreshAccountActiveIndex(ctx, accountID)
 	return nil
+}
+
+// scopedSlotKey 由 scope 生成槽位键。
+// scope = "account:{id}" → concurrency:account:{id}
+// scope = "shared:{group}" → concurrency:shared:{group}
+// 返回空字符串表示 scope 非法（调用方应退回 per-account 键或拒绝）。
+func scopedSlotKey(scope string) string {
+	if rest, ok := strings.CutPrefix(scope, "account:"); ok {
+		return accountSlotKeyPrefix + rest
+	}
+	if rest, ok := strings.CutPrefix(scope, "shared:"); ok {
+		return sharedSlotKeyPrefix + rest
+	}
+	return ""
+}
+
+// AcquireAccountSlotScoped 在作用域键上抢并发槽位。
+// 共享并发场景：同一 shared:{group} 的所有账号共用一个键，总和不超过 maxConcurrency。
+// 时间戳与活跃索引逻辑同 AcquireAccountSlot；共享组没有 per-ID 等待键，等待计数留在
+// 各账号自己的 wait:account:{id} 上（排队仍是账号级行为，只是抢槽换成共享键）。
+func (c *concurrencyCache) AcquireAccountSlotScoped(ctx context.Context, scope string, maxConcurrency int, requestID string) (bool, error) {
+	key := scopedSlotKey(scope)
+	if key == "" {
+		return false, fmt.Errorf("invalid slot scope: %q", scope)
+	}
+	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key}, maxConcurrency, c.slotTTLSeconds, requestID)
+	if err != nil {
+		return false, err
+	}
+	if result == 1 {
+		// 共享槽位无法用 int64 ID 直接索引；用 0 作为共享槽位的占位成员，
+		// 让后台清理仍能发现"有活跃共享键"并按键遍历。
+		c.touchActiveIndexAt(ctx, sharedActiveIndexKey, 0, now+int64(c.slotTTLSeconds))
+	}
+	return result == 1, nil
+}
+
+func (c *concurrencyCache) ReleaseAccountSlotScoped(ctx context.Context, scope string, requestID string) error {
+	key := scopedSlotKey(scope)
+	if key == "" {
+		return fmt.Errorf("invalid slot scope: %q", scope)
+	}
+	return c.rdb.ZRem(ctx, key, requestID).Err()
+}
+
+// GetScopedLoadBatch 批量读取作用域负载：清理过期成员 + ZCARD + （仅 account: 作用域）等待计数。
+// 返回以 scope 为键的负载信息；等待计数只对独立账号作用域有意义。
+func (c *concurrencyCache) GetScopedLoadBatch(ctx context.Context, reqs []service.ScopedConcurrencyRequest) (map[string]*service.AccountLoadInfo, error) {
+	if len(reqs) == 0 {
+		return map[string]*service.AccountLoadInfo{}, nil
+	}
+
+	now, err := c.rdb.Time(ctx).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redis TIME: %w", err)
+	}
+	cutoffTime := now.Unix() - int64(c.slotTTLSeconds)
+
+	type scopedCmd struct {
+		req      service.ScopedConcurrencyRequest
+		waitCmd  *redis.StringCmd
+		zcardCmd *redis.IntCmd
+	}
+	cmds := make([]scopedCmd, 0, len(reqs))
+	pipe := c.rdb.Pipeline()
+	for _, req := range reqs {
+		slotKey := scopedSlotKey(req.Scope)
+		if slotKey == "" {
+			continue
+		}
+		pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
+		cmd := scopedCmd{req: req, zcardCmd: pipe.ZCard(ctx, slotKey)}
+		// 仅独立账号作用域读取等待计数；共享作用域无 per-scope 等待键。
+		if rest, ok := strings.CutPrefix(req.Scope, "account:"); ok {
+			if accountID, convErr := strconv.ParseInt(rest, 10, 64); convErr == nil && accountID > 0 {
+				cmd.waitCmd = pipe.Get(ctx, accountWaitKey(accountID))
+			}
+		}
+		cmds = append(cmds, cmd)
+	}
+
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, fmt.Errorf("pipeline exec: %w", err)
+	}
+
+	result := make(map[string]*service.AccountLoadInfo, len(cmds))
+	for _, cmd := range cmds {
+		currentConcurrency := int(cmd.zcardCmd.Val())
+		waitingCount := 0
+		if cmd.waitCmd != nil {
+			if v, err := cmd.waitCmd.Int(); err == nil && v > 0 {
+				waitingCount = v
+			}
+		}
+		loadRate := 0
+		if cmd.req.MaxConcurrency > 0 {
+			loadRate = (currentConcurrency + waitingCount) * 100 / cmd.req.MaxConcurrency
+		}
+		result[cmd.req.Scope] = &service.AccountLoadInfo{
+			AccountID:          0,
+			CurrentConcurrency: currentConcurrency,
+			WaitingCount:       waitingCount,
+			LoadRate:           loadRate,
+		}
+	}
+	return result, nil
 }
 
 func (c *concurrencyCache) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {

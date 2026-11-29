@@ -35,6 +35,14 @@ type stubConcurrencyCacheForTest struct {
 	apiKeyConcurrency    map[int64]int
 	apiKeyConcurrencyErr error
 
+	// 共享并发作用域相关
+	acquireScopedResults        map[string]bool
+	lastAcquireScopedScope      *string
+	lastAcquireScopedMax        *int
+	lastReleaseScopedScope      *string
+	scopedLoadBatch             map[string]*AccountLoadInfo
+	scopedLoadBatchRequestCount int
+
 	// 记录调用
 	releasedAccountIDs       []int64
 	releasedRequestIDs       []string
@@ -94,6 +102,38 @@ func (c *stubConcurrencyCacheForTest) ReleaseAccountSlot(_ context.Context, acco
 	c.releasedAccountIDs = append(c.releasedAccountIDs, accountID)
 	c.releasedRequestIDs = append(c.releasedRequestIDs, requestID)
 	return c.releaseErr
+}
+func (c *stubConcurrencyCacheForTest) AcquireAccountSlotScoped(_ context.Context, scope string, maxConcurrency int, _ string) (bool, error) {
+	scopeCopy := scope
+	c.lastAcquireScopedScope = &scopeCopy
+	maxCopy := maxConcurrency
+	c.lastAcquireScopedMax = &maxCopy
+	if c.acquireScopedResults != nil {
+		if result, ok := c.acquireScopedResults[scope]; ok {
+			return result, nil
+		}
+	}
+	return c.acquireResult, c.acquireErr
+}
+func (c *stubConcurrencyCacheForTest) ReleaseAccountSlotScoped(_ context.Context, scope string, _ string) error {
+	scopeCopy := scope
+	c.lastReleaseScopedScope = &scopeCopy
+	return c.releaseErr
+}
+func (c *stubConcurrencyCacheForTest) GetScopedLoadBatch(_ context.Context, reqs []ScopedConcurrencyRequest) (map[string]*AccountLoadInfo, error) {
+	c.scopedLoadBatchRequestCount += len(reqs)
+	out := make(map[string]*AccountLoadInfo, len(reqs))
+	for _, r := range reqs {
+		if c.scopedLoadBatch != nil {
+			if info, ok := c.scopedLoadBatch[r.Scope]; ok && info != nil {
+				copied := *info
+				out[r.Scope] = &copied
+				continue
+			}
+		}
+		out[r.Scope] = &AccountLoadInfo{}
+	}
+	return out, nil
 }
 func (c *stubConcurrencyCacheForTest) GetAccountConcurrency(_ context.Context, _ int64) (int, error) {
 	return c.concurrency, c.concurrencyErr

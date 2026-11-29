@@ -779,6 +779,45 @@
         <div>
           <div class="mb-3 flex items-center justify-between">
             <label
+              id="bulk-edit-shared-concurrency-label"
+              class="input-label mb-0"
+              for="bulk-edit-shared-concurrency-enabled"
+            >
+              {{ t('admin.accounts.sharedConcurrency.title') }}
+            </label>
+            <input
+              v-model="enableSharedConcurrency"
+              id="bulk-edit-shared-concurrency-enabled"
+              type="checkbox"
+              aria-controls="bulk-edit-shared-concurrency"
+              class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+            />
+          </div>
+          <div v-if="enableSharedConcurrency" id="bulk-edit-shared-concurrency" class="space-y-2">
+            <input
+              v-model="sharedConcurrencyGroup"
+              id="bulk-edit-shared-concurrency-group"
+              type="text"
+              class="input"
+              :placeholder="t('admin.accounts.sharedConcurrency.groupPlaceholder')"
+              aria-labelledby="bulk-edit-shared-concurrency-label"
+            />
+            <input
+              v-model.number="sharedConcurrencyLimit"
+              id="bulk-edit-shared-concurrency-limit"
+              type="number"
+              min="1"
+              class="input"
+              :placeholder="t('admin.accounts.sharedConcurrency.limit')"
+              aria-labelledby="bulk-edit-shared-concurrency-label"
+              @input="sharedConcurrencyLimit = Math.max(1, Math.floor(sharedConcurrencyLimit || 1))"
+            />
+          </div>
+          <p v-else class="input-hint">{{ t('admin.accounts.sharedConcurrency.bulkHint') }}</p>
+        </div>
+        <div>
+          <div class="mb-3 flex items-center justify-between">
+            <label
               id="bulk-edit-load-factor-label"
               class="input-label mb-0"
               for="bulk-edit-load-factor-enabled"
@@ -1712,6 +1751,9 @@ const enableInterceptWarmup = ref(false)
 const enableHeaderOverride = ref(false)
 const enableProxy = ref(false)
 const enableConcurrency = ref(false)
+const enableSharedConcurrency = ref(false)
+const sharedConcurrencyGroup = ref('')
+const sharedConcurrencyLimit = ref<number | null>(null)
 const enableLoadFactor = ref(false)
 const enablePriority = ref(false)
 const enableRateMultiplier = ref(false)
@@ -2008,6 +2050,20 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
 
   if (enableConcurrency.value) {
     updates.concurrency = concurrency.value
+  }
+
+  if (enableSharedConcurrency.value) {
+    const extra = ensureExtra()
+    const group = sharedConcurrencyGroup.value.trim()
+    const limit = sharedConcurrencyLimit.value
+    if (group && limit != null && !Number.isNaN(limit) && limit > 0) {
+      extra.shared_concurrency_group = group
+      extra.shared_concurrency_limit = Math.floor(limit)
+    } else {
+      // 组名或上限为空 → 清除共享并发配置（后端约定 0/删除 = 关闭）
+      delete extra.shared_concurrency_group
+      delete extra.shared_concurrency_limit
+    }
   }
 
   if (enableLoadFactor.value) {
@@ -2430,6 +2486,9 @@ watch(
       enableHeaderOverride.value = false
       enableProxy.value = false
       enableConcurrency.value = false
+      enableSharedConcurrency.value = false
+      sharedConcurrencyGroup.value = ''
+      sharedConcurrencyLimit.value = null
       enableLoadFactor.value = false
       enablePriority.value = false
       enableRateMultiplier.value = false

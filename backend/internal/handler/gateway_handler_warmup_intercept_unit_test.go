@@ -120,6 +120,15 @@ func (f *fakeConcurrencyCache) AcquireAccountSlot(context.Context, int64, int, s
 	return true, nil
 }
 func (f *fakeConcurrencyCache) ReleaseAccountSlot(context.Context, int64, string) error { return nil }
+func (f *fakeConcurrencyCache) AcquireAccountSlotScoped(context.Context, string, int, string) (bool, error) {
+	return true, nil
+}
+func (f *fakeConcurrencyCache) ReleaseAccountSlotScoped(context.Context, string, string) error {
+	return nil
+}
+func (f *fakeConcurrencyCache) GetScopedLoadBatch(context.Context, []service.ScopedConcurrencyRequest) (map[string]*service.AccountLoadInfo, error) {
+	return map[string]*service.AccountLoadInfo{}, nil
+}
 func (f *fakeConcurrencyCache) GetAccountConcurrency(context.Context, int64) (int, error) {
 	return 0, nil
 }

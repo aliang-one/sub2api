@@ -28,6 +28,14 @@ type ConcurrencyCache interface {
 	GetAccountConcurrency(ctx context.Context, accountID int64) (int, error)
 	GetAccountConcurrencyBatch(ctx context.Context, accountIDs []int64) (map[int64]int, error)
 
+	// 作用域槽位管理（共享并发）
+	// scope 形如 "account:{id}" 或 "shared:{group}"，决定槽位键。
+	AcquireAccountSlotScoped(ctx context.Context, scope string, maxConcurrency int, requestID string) (bool, error)
+	ReleaseAccountSlotScoped(ctx context.Context, scope string, requestID string) error
+
+	// 作用域批量负载查询：每个 scope 一次 Redis 读取，共享组账号共享同一份计数。
+	GetScopedLoadBatch(ctx context.Context, reqs []ScopedConcurrencyRequest) (map[string]*AccountLoadInfo, error)
+
 	// 账号等待队列（账号级）
 	IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error)
 	DecrementAccountWaitCount(ctx context.Context, accountID int64) error
@@ -336,6 +344,13 @@ type UserLoadInfo struct {
 	LoadRate           int // 0-100+ (percent)
 }
 
+// ScopedConcurrencyRequest 描述一次作用域负载查询：scope 决定 Redis 键，
+// MaxConcurrency 是负载率分母。
+type ScopedConcurrencyRequest struct {
+	Scope          string
+	MaxConcurrency int
+}
+
 // AcquireAccountSlot attempts to acquire a concurrency slot for an account.
 // If the account is at max concurrency, it waits until a slot is available or timeout.
 // Returns a release function that MUST be called when the request completes.
@@ -364,6 +379,45 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 				defer cancel()
 				if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
 					logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
+				}
+			},
+		}, nil
+	}
+
+	return &AcquireResult{
+		Acquired:    false,
+		ReleaseFunc: nil,
+	}, nil
+}
+
+// AcquireAccountSlotScoped 是共享并发的核心入口。
+// scope 形如 "account:{id}"（独立并发）或 "shared:{group}"（共享并发），
+// 决定槽位落在哪个 Redis 键上；maxConcurrency 是该键的上限。
+// 独立并发路径等价于 AcquireAccountSlot(accountID, maxConcurrency)。
+func (s *ConcurrencyService) AcquireAccountSlotScoped(ctx context.Context, scope string, maxConcurrency int) (*AcquireResult, error) {
+	// If maxConcurrency is 0 or negative, no limit
+	if maxConcurrency <= 0 {
+		return &AcquireResult{
+			Acquired:    true,
+			ReleaseFunc: func() {}, // no-op
+		}, nil
+	}
+
+	requestID := generateRequestID()
+
+	acquired, err := s.cache.AcquireAccountSlotScoped(ctx, scope, maxConcurrency, requestID)
+	if err != nil {
+		return nil, err
+	}
+
+	if acquired {
+		return &AcquireResult{
+			Acquired: true,
+			ReleaseFunc: func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := s.cache.ReleaseAccountSlotScoped(bgCtx, scope, requestID); err != nil {
+					logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %s (req=%s): %v", scope, requestID, err)
 				}
 			},
 		}, nil
@@ -573,9 +627,112 @@ func (s *ConcurrencyService) GetAccountsLoadBatch(ctx context.Context, accounts 
 	return s.getAccountsLoadBatch(ctx, accounts, true)
 }
 
+// GetAccountsLoadBatchScoped 按作用域批量获取账号负载信息。
+// scopes[i] 形如 "account:{id}" 或 "shared:{group}"；同一共享组的多个账号
+// 会映射到同一个 Redis 键，返回相同的共享计数（CurrentConcurrency/WaitingCount 一致）。
+// maxConcurrency 按 scope 去重后取第一个非零值作为分母。
+func (s *ConcurrencyService) GetAccountsLoadBatchScoped(ctx context.Context, scopes map[int64]string, maxConcurrency map[int64]int) (map[int64]*AccountLoadInfo, error) {
+	if len(scopes) == 0 {
+		return map[int64]*AccountLoadInfo{}, nil
+	}
+	if s.cache == nil {
+		return map[int64]*AccountLoadInfo{}, nil
+	}
+
+	// 按 scope 去重，每个唯一 scope 只发一次 Redis 请求。
+	type scopedReq struct {
+		scope          string
+		maxConcurrency int
+	}
+	unique := make(map[string]scopedReq, len(scopes))
+	order := make([]string, 0, len(scopes))
+	for accountID, scope := range scopes {
+		req, ok := unique[scope]
+		if !ok {
+			req = scopedReq{scope: scope, maxConcurrency: maxConcurrency[accountID]}
+			unique[scope] = req
+			order = append(order, scope)
+		} else if req.maxConcurrency <= 0 {
+			req.maxConcurrency = maxConcurrency[accountID]
+			unique[scope] = req
+		}
+	}
+
+	reqs := make([]ScopedConcurrencyRequest, 0, len(order))
+	for _, scope := range order {
+		reqs = append(reqs, ScopedConcurrencyRequest{Scope: scope, MaxConcurrency: unique[scope].maxConcurrency})
+	}
+
+	result, err := s.cache.GetScopedLoadBatch(ctx, reqs)
+	if err != nil {
+		return nil, err
+	}
+
+	loadMap := make(map[int64]*AccountLoadInfo, len(scopes))
+	for accountID, scope := range scopes {
+		if info, ok := result[scope]; ok && info != nil {
+			copied := *info
+			loadMap[accountID] = &copied
+		} else {
+			loadMap[accountID] = &AccountLoadInfo{AccountID: accountID}
+		}
+	}
+	return loadMap, nil
+}
+
 // GetAccountsLoadBatchFresh 绕过极短 TTL 缓存，用于抢槽失败后的实时刷新兜底。
 func (s *ConcurrencyService) GetAccountsLoadBatchFresh(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
 	return s.getAccountsLoadBatch(ctx, accounts, false)
+}
+
+// getAccountsLoadBatchFreshScoped 是 GetAccountsLoadBatchScoped 的实时刷新变体：
+// 共享并发组的账号必须绕过 TTL 缓存读同一作用域键，否则共享计数可能滞后。
+func (s *ConcurrencyService) getAccountsLoadBatchFreshScoped(ctx context.Context, scopes map[int64]string, maxConcurrency map[int64]int) (map[int64]*AccountLoadInfo, error) {
+	if len(scopes) == 0 {
+		return map[int64]*AccountLoadInfo{}, nil
+	}
+	if s.cache == nil {
+		return map[int64]*AccountLoadInfo{}, nil
+	}
+
+	type scopedReq struct {
+		scope          string
+		maxConcurrency int
+	}
+	unique := make(map[string]scopedReq, len(scopes))
+	order := make([]string, 0, len(scopes))
+	for accountID, scope := range scopes {
+		req, ok := unique[scope]
+		if !ok {
+			req = scopedReq{scope: scope, maxConcurrency: maxConcurrency[accountID]}
+			unique[scope] = req
+			order = append(order, scope)
+		} else if req.maxConcurrency <= 0 {
+			req.maxConcurrency = maxConcurrency[accountID]
+			unique[scope] = req
+		}
+	}
+
+	reqs := make([]ScopedConcurrencyRequest, 0, len(order))
+	for _, scope := range order {
+		reqs = append(reqs, ScopedConcurrencyRequest{Scope: scope, MaxConcurrency: unique[scope].maxConcurrency})
+	}
+
+	result, err := s.cache.GetScopedLoadBatch(ctx, reqs)
+	if err != nil {
+		return nil, err
+	}
+
+	loadMap := make(map[int64]*AccountLoadInfo, len(scopes))
+	for accountID, scope := range scopes {
+		if info, ok := result[scope]; ok && info != nil {
+			copied := *info
+			loadMap[accountID] = &copied
+		} else {
+			loadMap[accountID] = &AccountLoadInfo{AccountID: accountID}
+		}
+	}
+	return loadMap, nil
 }
 
 func (s *ConcurrencyService) getAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency, allowCache bool) (map[int64]*AccountLoadInfo, error) {

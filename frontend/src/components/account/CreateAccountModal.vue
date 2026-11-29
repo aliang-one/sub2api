@@ -3242,7 +3242,22 @@
         <div>
           <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
           <input v-model.number="form.concurrency" type="number" min="1" class="input"
+            :disabled="sharedConcurrencyEnabled"
+            :class="{ 'opacity-50 cursor-not-allowed': sharedConcurrencyEnabled }"
             @input="form.concurrency = Math.max(1, form.concurrency || 1)" />
+          <label class="mt-2 flex cursor-pointer items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+            <input v-model="sharedConcurrencyEnabled" type="checkbox" class="h-3.5 w-3.5" />
+            <span>{{ t('admin.accounts.sharedConcurrency.enable') }}</span>
+          </label>
+        </div>
+        <div v-if="sharedConcurrencyEnabled" class="col-span-2 lg:col-span-1">
+          <label class="input-label">{{ t('admin.accounts.sharedConcurrency.group') }}</label>
+          <input v-model="sharedConcurrencyGroup" type="text" class="input"
+            :placeholder="t('admin.accounts.sharedConcurrency.groupPlaceholder')" />
+          <label class="input-label mt-2">{{ t('admin.accounts.sharedConcurrency.limit') }}</label>
+          <input v-model.number="sharedConcurrencyLimit" type="number" min="1" class="input"
+            @input="sharedConcurrencyLimit = Math.max(1, Math.floor(sharedConcurrencyLimit || 1))" />
+          <p class="input-hint">{{ t('admin.accounts.sharedConcurrency.hint') }}</p>
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.loadFactor') }}</label>
@@ -5065,6 +5080,12 @@ const form = reactive({
   expires_at: null as number | null
 })
 
+// Shared concurrency state (所有平台通用)
+const sharedConcurrencyEnabled = ref(false)
+const sharedConcurrencyGroup = ref('')
+const sharedConcurrencyLimit = ref<number | null>(null)
+
+
 // Helper to check if current type needs OAuth flow
 const isOAuthFlow = computed(() => {
   // Antigravity upstream 类型不需要 OAuth 流程
@@ -5213,6 +5234,9 @@ watch(
       addMethod.value = 'oauth'
       modelRestrictionMode.value = 'mapping'
       form.concurrency = 1
+      sharedConcurrencyEnabled.value = false
+      sharedConcurrencyGroup.value = ''
+      sharedConcurrencyLimit.value = null
       form.load_factor = null
     }
     if (newPlatform !== 'gemini' && newPlatform !== 'anthropic' && accountCategory.value === 'service_account') {
@@ -5650,6 +5674,9 @@ const resetForm = () => {
   form.credentials = {}
   form.proxy_id = null
   form.concurrency = 10
+  sharedConcurrencyEnabled.value = false
+  sharedConcurrencyGroup.value = ''
+  sharedConcurrencyLimit.value = null
   form.load_factor = null
   form.priority = 1
   form.rate_multiplier = 1
@@ -6324,8 +6351,17 @@ const createAccountAndFinish = async (
   if (!applyTempUnschedConfig(credentials)) {
     return
   }
-  // Inject quota limits for apikey/bedrock/service_account accounts
+  // Inject shared concurrency (extra 字段，所有平台通用)
   let finalExtra = withUpstreamRequestIdHeader(extra)
+  if (sharedConcurrencyEnabled.value && sharedConcurrencyGroup.value.trim() &&
+      sharedConcurrencyLimit.value != null && sharedConcurrencyLimit.value > 0) {
+    const sharedExtra: Record<string, unknown> = { ...(finalExtra || {}) }
+    sharedExtra.shared_concurrency_group = sharedConcurrencyGroup.value.trim()
+    sharedExtra.shared_concurrency_limit = Math.floor(sharedConcurrencyLimit.value)
+    finalExtra = sharedExtra
+  }
+
+  // Inject quota limits for apikey/bedrock/service_account accounts
   if (supportsAccountQuota(type)) {
     const quotaExtra: Record<string, unknown> = { ...(finalExtra || {}) }
     if (editQuotaLimit.value != null && editQuotaLimit.value > 0) {

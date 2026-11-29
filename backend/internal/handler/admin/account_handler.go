@@ -1033,6 +1033,8 @@ func (h *AccountHandler) Create(c *gin.Context) {
 	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
+	sanitizeSharedConcurrencyExtra(req.Extra)
+
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -1170,6 +1172,8 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
+	sanitizeSharedConcurrencyExtra(req.Extra)
+
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -2328,6 +2332,8 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
+	sanitizeSharedConcurrencyExtra(req.Extra)
+
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -3375,6 +3381,38 @@ func (h *AccountHandler) GetAntigravityDefaultModelMapping(c *gin.Context) {
 
 // sanitizeExtraBaseRPM 对 extra map 中的 base_rpm 值进行范围校验和归一化。
 // 负值归零，超过 10000 截断为 10000。extra 为 nil 或不含 base_rpm 时无操作。
+// sanitizeSharedConcurrencyExtra 规范化共享并发 extra 字段：
+// group 为空字符串视为关闭共享并发（同时清掉 limit）；开启时 limit 钳制到 [1, 10000]。
+func sanitizeSharedConcurrencyExtra(extra map[string]any) {
+	if extra == nil {
+		return
+	}
+	raw, ok := extra["shared_concurrency_group"]
+	if !ok {
+		return
+	}
+	group, _ := raw.(string)
+	group = strings.TrimSpace(group)
+	if group == "" {
+		delete(extra, "shared_concurrency_group")
+		delete(extra, "shared_concurrency_limit")
+		return
+	}
+	extra["shared_concurrency_group"] = group
+	if limitRaw, ok := extra["shared_concurrency_limit"]; ok {
+		limit := service.ParseExtraInt(limitRaw)
+		if limit < 1 {
+			limit = 1
+		} else if limit > 10000 {
+			limit = 10000
+		}
+		extra["shared_concurrency_limit"] = limit
+	} else {
+		// 有组无上限视为配置不完整：移除 group 让共享并发不生效。
+		delete(extra, "shared_concurrency_group")
+	}
+}
+
 func sanitizeExtraBaseRPM(extra map[string]any) {
 	if extra == nil {
 		return

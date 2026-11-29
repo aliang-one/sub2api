@@ -630,7 +630,10 @@ func shouldClearStickySession(account *Account, requestedModel string) bool {
 }
 
 type AccountWaitPlan struct {
-	AccountID      int64
+	AccountID int64
+	// SlotScope 决定等待时抢槽的 Redis 键：""（或 "account:{id}"）表示独立账号槽位，
+	// "shared:{group}" 表示共享并发组槽位。为空时按 AccountID 走原有独立路径。
+	SlotScope     string
 	MaxConcurrency int
 	Timeout        time.Duration
 	MaxWaiting     int
