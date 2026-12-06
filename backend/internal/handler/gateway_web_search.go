@@ -322,6 +322,7 @@ func (h *GatewayHandler) acquireWebSearchAccountSlot(
 		selected.WaitPlan.Timeout,
 		false,
 		&streamStarted,
+		selected.WaitPlan.SlotScope,
 	)
 	releaseWait()
 	if err != nil {

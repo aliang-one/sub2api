@@ -498,7 +498,7 @@ func (s *OpenAIGatewayService) selectAccountByPreviousResponseIDForCapability(
 			Account: account,
 			WaitPlan: &AccountWaitPlan{
 				AccountID:      accountID,
-				SlotScope:     account.SlotScope(),
+				SlotScope:      account.SlotScope(),
 				MaxConcurrency: account.SlotMaxConcurrency(),
 				Timeout:        cfg.StickySessionWaitTimeout,
 				MaxWaiting:     cfg.StickySessionMaxWaiting,
