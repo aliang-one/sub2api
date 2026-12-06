@@ -135,6 +135,13 @@ func (c *stubConcurrencyCacheForTest) GetScopedLoadBatch(_ context.Context, reqs
 	}
 	return out, nil
 }
+func (c *stubConcurrencyCacheForTest) GetScopedConcurrencyBatch(_ context.Context, scopes map[int64]string) (map[int64]int, error) {
+	out := make(map[int64]int, len(scopes))
+	for accountID := range scopes {
+		out[accountID] = c.concurrency
+	}
+	return out, nil
+}
 func (c *stubConcurrencyCacheForTest) GetAccountConcurrency(_ context.Context, _ int64) (int, error) {
 	return c.concurrency, c.concurrencyErr
 }

@@ -2160,6 +2160,14 @@ func (m *mockConcurrencyCache) GetScopedLoadBatch(_ context.Context, reqs []Scop
 	return result, nil
 }
 
+func (m *mockConcurrencyCache) GetScopedConcurrencyBatch(_ context.Context, scopes map[int64]string) (map[int64]int, error) {
+	result := make(map[int64]int, len(scopes))
+	for id := range scopes {
+		result[id] = 0
+	}
+	return result, nil
+}
+
 func (m *mockConcurrencyCache) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
 	return 0, nil
 }

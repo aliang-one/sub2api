@@ -129,6 +129,14 @@ func (f *fakeConcurrencyCache) ReleaseAccountSlotScoped(context.Context, string,
 func (f *fakeConcurrencyCache) GetScopedLoadBatch(context.Context, []service.ScopedConcurrencyRequest) (map[string]*service.AccountLoadInfo, error) {
 	return map[string]*service.AccountLoadInfo{}, nil
 }
+
+func (f *fakeConcurrencyCache) GetScopedConcurrencyBatch(_ context.Context, scopes map[int64]string) (map[int64]int, error) {
+	result := make(map[int64]int, len(scopes))
+	for id := range scopes {
+		result[id] = 0
+	}
+	return result, nil
+}
 func (f *fakeConcurrencyCache) GetAccountConcurrency(context.Context, int64) (int, error) {
 	return 0, nil
 }

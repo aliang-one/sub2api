@@ -27,6 +27,26 @@ func (c StubConcurrencyCache) AcquireAccountSlot(_ context.Context, _ int64, _ i
 func (c StubConcurrencyCache) ReleaseAccountSlot(_ context.Context, _ int64, _ string) error {
 	return nil
 }
+func (c StubConcurrencyCache) AcquireAccountSlotScoped(_ context.Context, _ string, _ int, _ string) (bool, error) {
+	return true, nil
+}
+func (c StubConcurrencyCache) ReleaseAccountSlotScoped(_ context.Context, _ string, _ string) error {
+	return nil
+}
+func (c StubConcurrencyCache) GetScopedLoadBatch(_ context.Context, reqs []service.ScopedConcurrencyRequest) (map[string]*service.AccountLoadInfo, error) {
+	result := make(map[string]*service.AccountLoadInfo, len(reqs))
+	for _, req := range reqs {
+		result[req.Scope] = &service.AccountLoadInfo{LoadRate: 0}
+	}
+	return result, nil
+}
+func (c StubConcurrencyCache) GetScopedConcurrencyBatch(_ context.Context, scopes map[int64]string) (map[int64]int, error) {
+	result := make(map[int64]int, len(scopes))
+	for id := range scopes {
+		result[id] = 0
+	}
+	return result, nil
+}
 func (c StubConcurrencyCache) GetAccountConcurrency(_ context.Context, _ int64) (int, error) {
 	return 0, nil
 }

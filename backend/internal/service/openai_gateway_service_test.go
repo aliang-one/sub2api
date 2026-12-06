@@ -341,6 +341,14 @@ func (c stubConcurrencyCache) GetScopedLoadBatch(_ context.Context, reqs []Scope
 	return out, nil
 }
 
+func (c stubConcurrencyCache) GetScopedConcurrencyBatch(_ context.Context, scopes map[int64]string) (map[int64]int, error) {
+	result := make(map[int64]int, len(scopes))
+	for id := range scopes {
+		result[id] = 0
+	}
+	return result, nil
+}
+
 func (c stubConcurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
 	if c.loadBatchErr != nil {
 		return nil, c.loadBatchErr

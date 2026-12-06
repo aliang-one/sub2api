@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +43,59 @@ func (c *upstreamCostTrackingConcurrencyCache) GetAccountsLoadBatch(_ context.Co
 			copied := *load
 			out[account.ID] = &copied
 		}
+	}
+	return out, nil
+}
+
+// accountIDFromTestSlotScope 把独立账号的作用域 "account:{id}" 还原为账号 ID。
+func accountIDFromTestSlotScope(scope string) (int64, bool) {
+	rest, ok := strings.CutPrefix(scope, "account:")
+	if !ok {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+// 调度器的负载查询与抢槽已改走作用域路径；独立账号的 scope 形如 "account:{id}"，
+// 这里映射回 per-account 行为，保持本测试对 acquireLimits / releases 的统计不变。
+func (c *upstreamCostTrackingConcurrencyCache) GetScopedLoadBatch(_ context.Context, reqs []ScopedConcurrencyRequest) (map[string]*AccountLoadInfo, error) {
+	out := make(map[string]*AccountLoadInfo, len(reqs))
+	for _, req := range reqs {
+		info := &AccountLoadInfo{}
+		if id, ok := accountIDFromTestSlotScope(req.Scope); ok {
+			if load := c.loadMap[id]; load != nil {
+				copied := *load
+				copied.AccountID = id
+				info = &copied
+			}
+		}
+		out[req.Scope] = info
+	}
+	return out, nil
+}
+
+func (c *upstreamCostTrackingConcurrencyCache) AcquireAccountSlotScoped(ctx context.Context, scope string, maxConcurrency int, requestID string) (bool, error) {
+	if id, ok := accountIDFromTestSlotScope(scope); ok {
+		return c.AcquireAccountSlot(ctx, id, maxConcurrency, requestID)
+	}
+	return false, errors.New("unexpected slot scope in test: " + scope)
+}
+
+func (c *upstreamCostTrackingConcurrencyCache) ReleaseAccountSlotScoped(ctx context.Context, scope string, requestID string) error {
+	if id, ok := accountIDFromTestSlotScope(scope); ok {
+		return c.ReleaseAccountSlot(ctx, id, requestID)
+	}
+	return errors.New("unexpected slot scope in test: " + scope)
+}
+
+func (c *upstreamCostTrackingConcurrencyCache) GetScopedConcurrencyBatch(_ context.Context, scopes map[int64]string) (map[int64]int, error) {
+	out := make(map[int64]int, len(scopes))
+	for id := range scopes {
+		out[id] = 0
 	}
 	return out, nil
 }
