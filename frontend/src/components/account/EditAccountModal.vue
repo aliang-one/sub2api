@@ -1940,16 +1940,19 @@
             :class="{ 'opacity-50 cursor-not-allowed': sharedConcurrencyEnabled }"
             @input="form.concurrency = Math.max(1, form.concurrency || 1)" />
           <label class="mt-2 flex cursor-pointer items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
-            <input v-model="sharedConcurrencyEnabled" type="checkbox" class="h-3.5 w-3.5" />
+            <input v-model="sharedConcurrencyEnabled" type="checkbox" class="h-3.5 w-3.5"
+              data-testid="edit-shared-concurrency-enabled" />
             <span>{{ t('admin.accounts.sharedConcurrency.enable') }}</span>
           </label>
         </div>
         <div v-if="sharedConcurrencyEnabled" class="col-span-2 lg:col-span-1">
           <label class="input-label">{{ t('admin.accounts.sharedConcurrency.group') }}</label>
           <input v-model="sharedConcurrencyGroup" type="text" class="input"
+            data-testid="edit-shared-concurrency-group"
             :placeholder="t('admin.accounts.sharedConcurrency.groupPlaceholder')" />
           <label class="input-label mt-2">{{ t('admin.accounts.sharedConcurrency.limit') }}</label>
           <input v-model.number="sharedConcurrencyLimit" type="number" min="1" class="input"
+            data-testid="edit-shared-concurrency-limit"
             @input="sharedConcurrencyLimit = Math.max(1, Math.floor(sharedConcurrencyLimit || 1))" />
           <p class="input-hint">{{ t('admin.accounts.sharedConcurrency.hint') }}</p>
         </div>
@@ -3518,6 +3521,12 @@ import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
+import {
+  readSharedConcurrencyInput,
+  validateSharedConcurrencyInput,
+  withSharedConcurrencyExtra,
+  type SharedConcurrencyInput
+} from '@/components/account/sharedConcurrency'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
 import {
   OPENAI_WS_MODE_CTX_POOL,
@@ -4165,6 +4174,11 @@ const antigravityMixedChannelConfirmed = ref(false)
 const sharedConcurrencyEnabled = ref(false)
 const sharedConcurrencyGroup = ref('')
 const sharedConcurrencyLimit = ref<number | null>(null)
+const sharedConcurrencyInput = (): SharedConcurrencyInput => ({
+  enabled: sharedConcurrencyEnabled.value,
+  group: sharedConcurrencyGroup.value,
+  limit: sharedConcurrencyLimit.value
+})
 
 // Quota control state (Anthropic OAuth/SetupToken only)
 const windowCostEnabled = ref(false)
@@ -4659,14 +4673,13 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   form.group_ids = newAccount.group_ids || []
   form.expires_at = newAccount.expires_at ?? null
 
-  // Shared concurrency (extra 字段，所有平台通用)
+  // Shared concurrency (extra 字段，所有平台通用)：组名与上限都合法才算开启，
+  // 上限可能是数字或数字字符串。
   {
-    const extra = (newAccount.extra as Record<string, unknown>) || {}
-    const group = typeof extra.shared_concurrency_group === 'string' ? extra.shared_concurrency_group.trim() : ''
-    const limit = Number(extra.shared_concurrency_limit)
-    sharedConcurrencyEnabled.value = group !== '' && Number.isFinite(limit) && limit > 0
-    sharedConcurrencyGroup.value = sharedConcurrencyEnabled.value ? group : ''
-    sharedConcurrencyLimit.value = sharedConcurrencyEnabled.value ? limit : null
+    const shared = readSharedConcurrencyInput(newAccount.extra)
+    sharedConcurrencyEnabled.value = shared.enabled
+    sharedConcurrencyGroup.value = shared.group
+    sharedConcurrencyLimit.value = shared.limit
   }
 
   // Load intercept warmup requests setting (applies to all account types)
@@ -5697,6 +5710,15 @@ const handleSubmit = async () => {
     appStore.showError(t('admin.accounts.pleaseSelectStatus'))
     return
   }
+
+  // 勾选共享并发后，组名或上限不合法时必须拦截：主更新路径会整体替换 extra，
+  // 放行等于把账号已有的共享并发配置静默删掉。取消勾选仍表示关闭。
+  const sharedConcurrencyError = validateSharedConcurrencyInput(sharedConcurrencyInput())
+  if (sharedConcurrencyError) {
+    appStore.showError(t(`admin.accounts.sharedConcurrency.validation.${sharedConcurrencyError}`))
+    return
+  }
+
 	if (autoResetCreditEnabled.value) {
 		const thresholds = [autoResetCredit5hThreshold.value, autoResetCredit7dThreshold.value]
 		if (thresholds.some((value) => !Number.isFinite(value) || value < 0.1 || value > 100)) {
@@ -6388,15 +6410,14 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    // Shared concurrency (extra 字段，所有平台通用)
+    // Shared concurrency (extra 字段，所有平台通用)。提交前已校验：勾选即组名与上限都合法；
+    // 未勾选表示关闭——主更新路径整体替换 extra，删掉两个键即可生效。
     {
       const currentExtra = (updatePayload.extra as Record<string, unknown>) ||
         (props.account.extra as Record<string, unknown>) || {}
-      const newExtra: Record<string, unknown> = { ...currentExtra }
-      if (sharedConcurrencyEnabled.value && sharedConcurrencyGroup.value.trim() &&
-          sharedConcurrencyLimit.value != null && sharedConcurrencyLimit.value > 0) {
-        newExtra.shared_concurrency_group = sharedConcurrencyGroup.value.trim()
-        newExtra.shared_concurrency_limit = Math.floor(sharedConcurrencyLimit.value)
+      let newExtra: Record<string, unknown> = { ...currentExtra }
+      if (sharedConcurrencyEnabled.value) {
+        newExtra = withSharedConcurrencyExtra(newExtra, sharedConcurrencyInput()) as Record<string, unknown>
       } else {
         delete newExtra.shared_concurrency_group
         delete newExtra.shared_concurrency_limit

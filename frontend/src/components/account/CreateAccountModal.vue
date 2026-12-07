@@ -3246,16 +3246,19 @@
             :class="{ 'opacity-50 cursor-not-allowed': sharedConcurrencyEnabled }"
             @input="form.concurrency = Math.max(1, form.concurrency || 1)" />
           <label class="mt-2 flex cursor-pointer items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
-            <input v-model="sharedConcurrencyEnabled" type="checkbox" class="h-3.5 w-3.5" />
+            <input v-model="sharedConcurrencyEnabled" type="checkbox" class="h-3.5 w-3.5"
+              data-testid="create-shared-concurrency-enabled" />
             <span>{{ t('admin.accounts.sharedConcurrency.enable') }}</span>
           </label>
         </div>
         <div v-if="sharedConcurrencyEnabled" class="col-span-2 lg:col-span-1">
           <label class="input-label">{{ t('admin.accounts.sharedConcurrency.group') }}</label>
           <input v-model="sharedConcurrencyGroup" type="text" class="input"
+            data-testid="create-shared-concurrency-group"
             :placeholder="t('admin.accounts.sharedConcurrency.groupPlaceholder')" />
           <label class="input-label mt-2">{{ t('admin.accounts.sharedConcurrency.limit') }}</label>
           <input v-model.number="sharedConcurrencyLimit" type="number" min="1" class="input"
+            data-testid="create-shared-concurrency-limit"
             @input="sharedConcurrencyLimit = Math.max(1, Math.floor(sharedConcurrencyLimit || 1))" />
           <p class="input-hint">{{ t('admin.accounts.sharedConcurrency.hint') }}</p>
         </div>
@@ -4212,6 +4215,11 @@ import { applyExplicitCacheUpstreamCredentials, isOfficialGeminiBaseUrl } from '
 import OpenCodeGoProtocolRulesEditor from '@/components/account/OpenCodeGoProtocolRulesEditor.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
+import {
+  validateSharedConcurrencyInput,
+  withSharedConcurrencyPayload,
+  type SharedConcurrencyInput
+} from '@/components/account/sharedConcurrency'
 import {
   applyAntigravityProjectID,
   applyHeaderOverride,
@@ -5610,10 +5618,30 @@ const ensureAntigravityMixedChannelConfirmed = async (onConfirm: () => Promise<v
   }
 }
 
+// 共享并发（所有平台通用）：所有创建路径共用同一个出口，在这里统一合并勾选的
+// shared_concurrency_group / shared_concurrency_limit。OAuth 兑换、RT/会话 Key 批量、
+// Codex 导入等路径各自拼 extra 时不再需要（也不应该）单独处理这两个键。
+const sharedConcurrencyInput = (): SharedConcurrencyInput => ({
+  enabled: sharedConcurrencyEnabled.value,
+  group: sharedConcurrencyGroup.value,
+  limit: sharedConcurrencyLimit.value
+})
+
+// 勾选后组名或上限不合法时阻止提交：否则后端要么 400，要么账号在无共享并发的状态下被创建。
+const ensureSharedConcurrencyValid = (): boolean => {
+  const error = validateSharedConcurrencyInput(sharedConcurrencyInput())
+  if (!error) return true
+  appStore.showError(t(`admin.accounts.sharedConcurrency.validation.${error}`))
+  return false
+}
+
+const createAccount = (payload: CreateAccountRequest) =>
+  adminAPI.accounts.create(withAntigravityConfirmFlag(withSharedConcurrencyPayload(payload, sharedConcurrencyInput())))
+
 const submitCreateAccount = async (payload: CreateAccountRequest) => {
   submitting.value = true
   try {
-    const account = await adminAPI.accounts.create(withAntigravityConfirmFlag(payload))
+    const account = await createAccount(payload)
     const modelMapping = payload.credentials.model_mapping
     const hasConcreteMappedTarget = payload.type === 'apikey' &&
       typeof modelMapping === 'object' &&
@@ -6007,6 +6035,12 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
 }
 
 const handleSubmit = async () => {
+  // 勾选共享并发后组名/上限必须合法：第一步就拦截，覆盖后续所有创建路径
+  //（API Key 直建、OAuth 兑换、RT/会话 Key 批量、Codex 导入都经由本表单进入）。
+  if (!ensureSharedConcurrencyValid()) {
+    return
+  }
+
   // For OAuth-based type, handle OAuth flow (goes to step 2)
   if (isOAuthFlow.value) {
     if (!isGrokSSOInputMethod.value && !form.name.trim()) {
@@ -6351,15 +6385,8 @@ const createAccountAndFinish = async (
   if (!applyTempUnschedConfig(credentials)) {
     return
   }
-  // Inject shared concurrency (extra 字段，所有平台通用)
+  // 共享并发键不在这里处理：统一由 createAccount 出口合并（见 sharedConcurrencyInput）。
   let finalExtra = withUpstreamRequestIdHeader(extra)
-  if (sharedConcurrencyEnabled.value && sharedConcurrencyGroup.value.trim() &&
-      sharedConcurrencyLimit.value != null && sharedConcurrencyLimit.value > 0) {
-    const sharedExtra: Record<string, unknown> = { ...(finalExtra || {}) }
-    sharedExtra.shared_concurrency_group = sharedConcurrencyGroup.value.trim()
-    sharedExtra.shared_concurrency_limit = Math.floor(sharedConcurrencyLimit.value)
-    finalExtra = sharedExtra
-  }
 
   // Inject quota limits for apikey/bedrock/service_account accounts
   if (supportsAccountQuota(type)) {
@@ -6481,7 +6508,7 @@ const handleGrokValidateRT = async (refreshTokenInput: string) => {
           return
         }
 
-        await adminAPI.accounts.create({
+        await createAccount({
           name: accountName,
           notes: form.notes,
           platform: 'grok',
@@ -6658,7 +6685,7 @@ const handleGrokAuthorizePassword = async (emailPasswordInput: string) => {
           return
         }
 
-        await adminAPI.accounts.create({
+        await createAccount({
           name: accountName,
           notes: form.notes,
           platform: 'grok',
@@ -6757,7 +6784,7 @@ const handleOpenAIExchange = async (authCode: string) => {
     }
 
     if (shouldCreateOpenAI) {
-      await adminAPI.accounts.create({
+      await createAccount({
         name: form.name,
         notes: form.notes,
         platform: 'openai',
@@ -6865,7 +6892,7 @@ const handleOpenAIImportCodexSession = async (content: string) => {
 
   try {
     const extra = buildOpenAICodexImportExtra()
-    const result = await adminAPI.accounts.importCodexSession({
+    const result = await adminAPI.accounts.importCodexSession(withSharedConcurrencyPayload({
       content: trimmed,
       name: form.name,
       notes: form.notes || null,
@@ -6880,7 +6907,7 @@ const handleOpenAIImportCodexSession = async (content: string) => {
       credential_extras: Object.keys(credentialExtras).length > 0 ? credentialExtras : undefined,
       extra: withUpstreamRequestIdHeader(extra),
       update_existing: true
-    })
+    }, sharedConcurrencyInput()))
 
     const successCount = result.created + result.updated
     const params = {
@@ -6943,7 +6970,7 @@ const handleOpenAIImportCodexPAT = async (accessToken: string) => {
 
   try {
     const extra = buildOpenAICodexImportExtra()
-    await adminAPI.accounts.createOpenAICodexPAT({
+    await adminAPI.accounts.createOpenAICodexPAT(withSharedConcurrencyPayload({
       access_token: trimmed,
       name: form.name,
       notes: form.notes || null,
@@ -6957,7 +6984,7 @@ const handleOpenAIImportCodexPAT = async (accessToken: string) => {
       auto_pause_on_expired: autoPauseOnExpired.value,
       credential_extras: Object.keys(credentialExtras).length > 0 ? credentialExtras : undefined,
       extra: withUpstreamRequestIdHeader(extra)
-    })
+    }, sharedConcurrencyInput()))
 
     appStore.showSuccess(t('admin.accounts.accountCreated'))
     emit('created')
@@ -7038,7 +7065,7 @@ const handleOpenAIBatchRT = async (refreshTokenInput: string, clientId?: string)
         const accountName = refreshTokens.length > 1 ? `${baseName} #${i + 1}` : baseName
 
         if (shouldCreateOpenAI) {
-          await adminAPI.accounts.create({
+          await createAccount({
             name: accountName,
             notes: form.notes,
             platform: 'openai',
@@ -7137,7 +7164,7 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
         const accountName = refreshTokens.length > 1 ? `${form.name} #${i + 1}` : form.name
 
         // Note: Antigravity doesn't have buildExtraInfo, so we pass empty extra or rely on credentials
-        const createPayload = withAntigravityConfirmFlag({
+        const createPayload: CreateAccountRequest = {
           name: accountName,
           notes: form.notes,
           platform: 'antigravity',
@@ -7152,8 +7179,8 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
           group_ids: form.group_ids,
           expires_at: form.expires_at,
           auto_pause_on_expired: autoPauseOnExpired.value
-        })
-        await adminAPI.accounts.create(createPayload)
+        }
+        await createAccount(createPayload)
         successCount++
       } catch (error: any) {
         failedCount++
@@ -7518,7 +7545,7 @@ const handleCookieAuth = async (sessionKey: string) => {
           credentials.temp_unschedulable_rules = tempUnschedPayload
         }
 
-        await adminAPI.accounts.create({
+        await createAccount({
           name: accountName,
           notes: form.notes,
           platform: form.platform,

@@ -42,6 +42,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account } from '@/types'
 import { supportsAccountQuota } from '@/utils/accountQuota'
+import { readSharedConcurrencyInput } from '@/components/account/sharedConcurrency'
 import CapacityBadge from '@/components/account/CapacityBadge.vue'
 import QuotaBadge from '@/components/account/QuotaBadge.vue'
 
@@ -54,20 +55,12 @@ const { t } = useI18n()
 // ====== 并发 ======
 const currentConcurrency = computed(() => props.account.current_concurrency || 0)
 
-// 共享并发（extra 字段）：启用时列表里的并发徽标上限显示共享 limit
-const sharedConcurrencyGroup = computed(() => {
-  const extra = props.account.extra as Record<string, unknown> | undefined
-  const raw = extra?.shared_concurrency_group
-  return typeof raw === 'string' ? raw.trim() : ''
-})
-const sharedConcurrencyLimit = computed(() => {
-  const extra = props.account.extra as Record<string, unknown> | undefined
-  const raw = Number(extra?.shared_concurrency_limit)
-  return Number.isFinite(raw) && raw > 0 ? raw : null
-})
-const isSharedConcurrency = computed(() =>
-  sharedConcurrencyGroup.value !== '' && sharedConcurrencyLimit.value != null
-)
+// 共享并发（extra 字段）：启用时列表里的并发徽标上限显示共享 limit。
+// 上限在 extra 里可能是数字或数字字符串，解析规则与编辑弹窗共用同一份实现。
+const sharedConcurrency = computed(() => readSharedConcurrencyInput(props.account.extra))
+const sharedConcurrencyGroup = computed(() => sharedConcurrency.value.group)
+const sharedConcurrencyLimit = computed(() => sharedConcurrency.value.limit)
+const isSharedConcurrency = computed(() => sharedConcurrency.value.enabled)
 
 const concurrencyClass = computed(() => {
   const current = currentConcurrency.value

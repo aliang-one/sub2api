@@ -1354,10 +1354,6 @@ export interface Account {
   max_sessions?: number | null
   session_idle_timeout_minutes?: number | null
 
-  // 共享并发（所有平台通用；extra 字段投影）
-  shared_concurrency_group?: string | null
-  shared_concurrency_limit?: number | null
-
   // RPM 限制（仅 Anthropic OAuth/SetupToken 账号有效）
   base_rpm?: number | null
   rpm_strategy?: string | null

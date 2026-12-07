@@ -812,6 +812,7 @@
               aria-labelledby="bulk-edit-shared-concurrency-label"
               @input="sharedConcurrencyLimit = Math.max(1, Math.floor(sharedConcurrencyLimit || 1))"
             />
+            <p class="input-hint">{{ t('admin.accounts.sharedConcurrency.bulkEnabledHint') }}</p>
           </div>
           <p v-else class="input-hint">{{ t('admin.accounts.sharedConcurrency.bulkHint') }}</p>
         </div>
@@ -1615,6 +1616,7 @@ import {
   resolveOpenAIWSModeHintKey
 } from '@/utils/openaiWsMode'
 import type { OpenAIWSMode } from '@/utils/openaiWsMode'
+import { buildSharedConcurrencyBulkExtra } from '@/components/account/sharedConcurrency'
 interface Props {
   show: boolean
   accountIds: number[]
@@ -1754,6 +1756,11 @@ const enableConcurrency = ref(false)
 const enableSharedConcurrency = ref(false)
 const sharedConcurrencyGroup = ref('')
 const sharedConcurrencyLimit = ref<number | null>(null)
+const sharedConcurrencyInput = () => ({
+  enabled: enableSharedConcurrency.value,
+  group: sharedConcurrencyGroup.value,
+  limit: sharedConcurrencyLimit.value
+})
 const enableLoadFactor = ref(false)
 const enablePriority = ref(false)
 const enableRateMultiplier = ref(false)
@@ -2053,16 +2060,11 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
   }
 
   if (enableSharedConcurrency.value) {
-    const extra = ensureExtra()
-    const group = sharedConcurrencyGroup.value.trim()
-    const limit = sharedConcurrencyLimit.value
-    if (group && limit != null && !Number.isNaN(limit) && limit > 0) {
-      extra.shared_concurrency_group = group
-      extra.shared_concurrency_limit = Math.floor(limit)
-    } else {
-      // 组名或上限为空 → 清除共享并发配置（后端约定 0/删除 = 关闭）
-      delete extra.shared_concurrency_group
-      delete extra.shared_concurrency_limit
+    // 批量路径是按键合并 extra：删键不等于关闭。组名留空要显式发 "" 让后端清除，
+    // 组名 + 上限齐全则写入两个键；上限不可用的情况已在 handleSubmit 拦截。
+    const { extra } = buildSharedConcurrencyBulkExtra(sharedConcurrencyInput())
+    if (Object.keys(extra).length > 0) {
+      Object.assign(ensureExtra(), extra)
     }
   }
 
@@ -2340,6 +2342,7 @@ const handleSubmit = async () => {
     enableHeaderOverride.value ||
     enableProxy.value ||
     enableConcurrency.value ||
+    enableSharedConcurrency.value ||
     enableLoadFactor.value ||
     enablePriority.value ||
     enableRateMultiplier.value ||
@@ -2381,6 +2384,16 @@ const handleSubmit = async () => {
     const headerError = validateHeaderOverrideRows(headerOverrideRows.value)
     if (headerError) {
       appStore.showError(t(`admin.accounts.headerOverride.${headerError}`))
+      return
+    }
+  }
+
+  if (enableSharedConcurrency.value) {
+    // 组名留空 = 显式关闭所选账号的共享并发，是合法意图；但填了组名却没有可用上限
+    // 既不能当作关闭、也不能发给后端（会 400），必须拦下让管理员补全。
+    const { error } = buildSharedConcurrencyBulkExtra(sharedConcurrencyInput())
+    if (error) {
+      appStore.showError(t(`admin.accounts.sharedConcurrency.validation.${error}`))
       return
     }
   }
