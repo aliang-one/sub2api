@@ -470,6 +470,16 @@ func scopedLiveKey(scope string) string {
 	return ""
 }
 
+// liveLeaseAccountKeys 返回 Live 租约脚本使用的账号维度键（普通槽位键 + Live 租约键）。
+// 共享并发组用组级键，使实时会话计入组上限；作用域为空或独立账号作用域时按账号维护，
+// 兼容部署前保存的 live 记录。
+func liveLeaseAccountKeys(slotScope string, accountID int64) (regularKey, liveKey string) {
+	if group, ok := sharedGroupFromScope(slotScope); ok {
+		return sharedSlotKey(group), liveSharedSlotKey(group)
+	}
+	return accountSlotKey(accountID), liveAccountSlotKey(accountID)
+}
+
 // scopedWaitKey 返回作用域对应的等待队列计数键。
 func scopedWaitKey(scope string) string {
 	if id, ok := accountIDFromScope(scope); ok {
@@ -1107,6 +1117,7 @@ func (c *concurrencyCache) AcquireLiveLease(
 	apiKeyID int64,
 	leaseID string,
 	replacingRegularSlots bool,
+	slotScope string,
 ) (bool, error) {
 	if c == nil || c.rdb == nil || accountID <= 0 || userID <= 0 || apiKeyID <= 0 || leaseID == "" {
 		return false, nil
@@ -1115,9 +1126,10 @@ func (c *concurrencyCache) AcquireLiveLease(
 	if replacingRegularSlots {
 		replacing = 1
 	}
+	accountRegular, accountLive := liveLeaseAccountKeys(slotScope, accountID)
 	result, err := acquireLiveLeaseScript.Run(ctx, c.rdb, []string{
-		accountSlotKey(accountID),
-		liveAccountSlotKey(accountID),
+		accountRegular,
+		accountLive,
 		userSlotKey(userID),
 		liveUserSlotKey(userID),
 		liveAPIKeySlotKey(apiKeyID),
@@ -1125,24 +1137,26 @@ func (c *concurrencyCache) AcquireLiveLease(
 	return result == 1, err
 }
 
-func (c *concurrencyCache) RefreshLiveLease(ctx context.Context, accountID, userID, apiKeyID int64, leaseID string) (bool, error) {
+func (c *concurrencyCache) RefreshLiveLease(ctx context.Context, accountID, userID, apiKeyID int64, leaseID, slotScope string) (bool, error) {
 	if c == nil || c.rdb == nil || leaseID == "" {
 		return false, nil
 	}
+	_, accountLive := liveLeaseAccountKeys(slotScope, accountID)
 	result, err := refreshLiveLeaseScript.Run(ctx, c.rdb, []string{
-		liveAccountSlotKey(accountID),
+		accountLive,
 		liveUserSlotKey(userID),
 		liveAPIKeySlotKey(apiKeyID),
 	}, liveLeaseTTLSeconds, leaseID).Int()
 	return result == 1, err
 }
 
-func (c *concurrencyCache) ReleaseLiveLease(ctx context.Context, accountID, userID, apiKeyID int64, leaseID string) error {
+func (c *concurrencyCache) ReleaseLiveLease(ctx context.Context, accountID, userID, apiKeyID int64, leaseID, slotScope string) error {
 	if c == nil || c.rdb == nil || leaseID == "" {
 		return nil
 	}
+	_, accountLive := liveLeaseAccountKeys(slotScope, accountID)
 	pipe := c.rdb.TxPipeline()
-	pipe.ZRem(ctx, liveAccountSlotKey(accountID), leaseID)
+	pipe.ZRem(ctx, accountLive, leaseID)
 	pipe.ZRem(ctx, liveUserSlotKey(userID), leaseID)
 	pipe.ZRem(ctx, liveAPIKeySlotKey(apiKeyID), leaseID)
 	_, err := pipe.Exec(ctx)

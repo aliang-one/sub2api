@@ -113,6 +113,8 @@ func (s *ConcurrencyCacheSuite) TestLiveLease_CountsTowardRegularAccountAndUserL
 		apiKeyID,
 		"live-integration",
 		false,
+		// 作用域为空：按独立账号维护租约（与部署前的行为一致）。
+		"",
 	)
 	require.NoError(s.T(), err)
 	require.True(s.T(), acquired)
@@ -124,10 +126,10 @@ func (s *ConcurrencyCacheSuite) TestLiveLease_CountsTowardRegularAccountAndUserL
 	require.NoError(s.T(), err)
 	require.False(s.T(), regularUser)
 
-	refreshed, err := liveCache.RefreshLiveLease(s.ctx, accountID, userID, apiKeyID, "live-integration")
+	refreshed, err := liveCache.RefreshLiveLease(s.ctx, accountID, userID, apiKeyID, "live-integration", "")
 	require.NoError(s.T(), err)
 	require.True(s.T(), refreshed)
-	require.NoError(s.T(), liveCache.ReleaseLiveLease(s.ctx, accountID, userID, apiKeyID, "live-integration"))
+	require.NoError(s.T(), liveCache.ReleaseLiveLease(s.ctx, accountID, userID, apiKeyID, "live-integration", ""))
 	regularAccount, err = s.cache.AcquireAccountSlot(s.ctx, accountID, 1, "regular-account")
 	require.NoError(s.T(), err)
 	require.True(s.T(), regularAccount)

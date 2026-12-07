@@ -26,7 +26,7 @@ func TestLiveLeaseReplacesRegularSlotsAndCountsTowardLimits(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, userAcquired)
 
-	acquired, err := live.AcquireLiveLease(ctx, 10, 1, 20, 1, 30, "live-lease", true)
+	acquired, err := live.AcquireLiveLease(ctx, 10, 1, 20, 1, 30, "live-lease", true, "")
 	require.NoError(t, err)
 	require.True(t, acquired)
 	require.NoError(t, regular.ReleaseAccountSlot(ctx, 10, "regular-account"))
@@ -42,10 +42,10 @@ func TestLiveLeaseReplacesRegularSlotsAndCountsTowardLimits(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, accountAcquired)
 
-	refreshed, err := live.RefreshLiveLease(ctx, 10, 20, 30, "live-lease")
+	refreshed, err := live.RefreshLiveLease(ctx, 10, 20, 30, "live-lease", "")
 	require.NoError(t, err)
 	require.True(t, refreshed)
-	require.NoError(t, live.ReleaseLiveLease(ctx, 10, 20, 30, "live-lease"))
+	require.NoError(t, live.ReleaseLiveLease(ctx, 10, 20, 30, "live-lease", ""))
 	accountAcquired, err = regular.AcquireAccountSlot(ctx, 10, 1, "ordinary-allowed")
 	require.NoError(t, err)
 	require.True(t, accountAcquired)
@@ -59,7 +59,7 @@ func TestLiveLeaseExpiresWithoutRefresh(t *testing.T) {
 	require.True(t, ok)
 	ctx := context.Background()
 
-	acquired, err := live.AcquireLiveLease(ctx, 10, 1, 20, 1, 30, "expired-live", false)
+	acquired, err := live.AcquireLiveLease(ctx, 10, 1, 20, 1, 30, "expired-live", false, "")
 	require.NoError(t, err)
 	require.True(t, acquired)
 
@@ -67,7 +67,7 @@ func TestLiveLeaseExpiresWithoutRefresh(t *testing.T) {
 	acquired, err = regular.AcquireAccountSlot(ctx, 10, 1, "ordinary-after-expiry")
 	require.NoError(t, err)
 	require.True(t, acquired)
-	refreshed, err := live.RefreshLiveLease(ctx, 10, 20, 30, "expired-live")
+	refreshed, err := live.RefreshLiveLease(ctx, 10, 20, 30, "expired-live", "")
 	require.NoError(t, err)
 	require.False(t, refreshed)
 }

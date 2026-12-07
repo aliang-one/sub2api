@@ -207,6 +207,7 @@ func (c *liveTestConcurrencyCache) AcquireLiveLease(
 	int64,
 	string,
 	bool,
+	string,
 ) (bool, error) {
 	return true, nil
 }
@@ -217,6 +218,7 @@ func (c *liveTestConcurrencyCache) RefreshLiveLease(
 	int64,
 	int64,
 	string,
+	string,
 ) (bool, error) {
 	return true, nil
 }
@@ -226,6 +228,7 @@ func (c *liveTestConcurrencyCache) ReleaseLiveLease(
 	int64,
 	int64,
 	int64,
+	string,
 	string,
 ) error {
 	c.mu.Lock()

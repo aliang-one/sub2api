@@ -216,3 +216,83 @@ func TestConcurrencyCache_ScopedReads_IncludeLiveLeases(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ok, "组上限已被 live 租约占用")
 }
+
+// Live 租约 × 共享并发组：实时会话的租约落在组级 Live 键并计入组上限，
+// 刷新与释放也作用于同一个键；独立账号的租约仍在账号级 Live 键上。
+func TestConcurrencyCache_LiveLease_SharedScopeCountsTowardGroupLimit(t *testing.T) {
+	cache, _ := newSharedConcurrencyTestCache(t)
+	ctx := context.Background()
+
+	acquired, err := cache.AcquireLiveLease(ctx, 7, 2, 100, 0, 200, "lease-1", false, "shared:pool-a")
+	require.NoError(t, err)
+	require.True(t, acquired)
+	require.Equal(t, int64(1), cache.rdb.ZCard(ctx, liveSharedSlotKeyPrefix+"pool-a").Val(), "租约应落在组级 Live 键")
+	require.Equal(t, int64(0), cache.rdb.Exists(ctx, liveAccountSlotKeyPrefix+"7").Val(), "不再写账号级 Live 键")
+
+	// 组上限 2：租约占 1 个，槽位只能再拿 1 个。
+	ok, err := cache.AcquireAccountSlotScoped(ctx, "shared:pool-a", 2, "req-1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = cache.AcquireAccountSlotScoped(ctx, "shared:pool-a", 2, "req-2")
+	require.NoError(t, err)
+	require.False(t, ok, "Live 租约占用的容量计入组上限")
+
+	acquired, err = cache.AcquireLiveLease(ctx, 7, 2, 100, 0, 200, "lease-2", false, "shared:pool-a")
+	require.NoError(t, err)
+	require.False(t, acquired, "组已满时拒绝新的实时会话")
+
+	refreshed, err := cache.RefreshLiveLease(ctx, 7, 100, 200, "lease-1", "shared:pool-a")
+	require.NoError(t, err)
+	require.True(t, refreshed)
+	require.NoError(t, cache.ReleaseLiveLease(ctx, 7, 100, 200, "lease-1", "shared:pool-a"))
+	require.Equal(t, int64(0), cache.rdb.ZCard(ctx, liveSharedSlotKeyPrefix+"pool-a").Val())
+	require.Equal(t, int64(0), cache.rdb.ZCard(ctx, liveUserSlotKeyPrefix+"100").Val(), "用户维度的租约同步释放")
+
+	ok, err = cache.AcquireAccountSlotScoped(ctx, "shared:pool-a", 2, "req-2")
+	require.NoError(t, err)
+	require.True(t, ok, "租约释放后组容量恢复")
+}
+
+// 作用域为空（部署前保存的 live 记录）或独立账号作用域：租约仍按账号维护。
+func TestConcurrencyCache_LiveLease_LegacyScopeStaysPerAccount(t *testing.T) {
+	cache, _ := newSharedConcurrencyTestCache(t)
+	ctx := context.Background()
+
+	for _, scope := range []string{"", "account:7"} {
+		acquired, err := cache.AcquireLiveLease(ctx, 7, 1, 100, 0, 200, "lease-"+scope, false, scope)
+		require.NoError(t, err)
+		require.True(t, acquired, scope)
+		require.NoError(t, cache.ReleaseLiveLease(ctx, 7, 100, 200, "lease-"+scope, scope))
+	}
+	require.Equal(t, int64(0), cache.rdb.Exists(ctx, liveSharedSlotKeyPrefix).Val())
+}
+
+// Live 记录持久化槽位作用域：刷新与释放租约时要落回同一个键。
+// 部署前保存的记录没有该字段，读取为空即按独立账号处理。
+func TestGatewayCache_LiveCallRecordRoundTripsSlotScope(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	store, ok := NewGatewayCache(rdb).(service.LiveCallStore)
+	require.True(t, ok)
+	ctx := context.Background()
+
+	record := &service.LiveCallRecord{
+		CallID:           "call-1",
+		CallHash:         HashLiveCallID("call-1"),
+		AccountID:        7,
+		LeaseID:          "lease",
+		AccountSlotScope: "shared:pool-a",
+		CreatedAt:        time.Now(),
+		ExpiresAt:        time.Now().Add(time.Hour),
+	}
+	require.NoError(t, store.SaveLiveCall(ctx, record, time.Hour))
+	loaded, err := store.GetLiveCall(ctx, record.CallHash)
+	require.NoError(t, err)
+	require.Equal(t, "shared:pool-a", loaded.AccountSlotScope)
+
+	require.NoError(t, rdb.HDel(ctx, liveCallKey(record.CallHash), "account_slot_scope").Err())
+	legacy, err := store.GetLiveCall(ctx, record.CallHash)
+	require.NoError(t, err)
+	require.Equal(t, "", legacy.AccountSlotScope, "旧记录没有该字段时按独立账号处理")
+}

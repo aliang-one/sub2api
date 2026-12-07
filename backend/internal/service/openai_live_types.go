@@ -68,6 +68,9 @@ type LiveCallRecord struct {
 	InboundEndpoint string
 	// AttestationCiphertext 仅用于让同一会话的 Sideband 复用创建时的证明。
 	AttestationCiphertext string
+	// AccountSlotScope 是抢 Live 租约时使用的槽位作用域：共享并发组为 "shared:{group}"，
+	// 独立账号为空或 "account:{id}"。刷新与释放租据必须落到同一个键上。
+	AccountSlotScope string
 }
 
 type LiveCallCreated struct {
@@ -97,7 +100,8 @@ type LiveConcurrencyCache interface {
 		apiKeyID int64,
 		leaseID string,
 		replacingRegularSlots bool,
+		slotScope string,
 	) (bool, error)
-	RefreshLiveLease(ctx context.Context, accountID, userID, apiKeyID int64, leaseID string) (bool, error)
-	ReleaseLiveLease(ctx context.Context, accountID, userID, apiKeyID int64, leaseID string) error
+	RefreshLiveLease(ctx context.Context, accountID, userID, apiKeyID int64, leaseID, slotScope string) (bool, error)
+	ReleaseLiveLease(ctx context.Context, accountID, userID, apiKeyID int64, leaseID, slotScope string) error
 }
