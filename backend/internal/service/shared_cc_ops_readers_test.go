@@ -92,16 +92,18 @@ func TestOpsConcurrency_ScopedLoadReadsAndAggregation(t *testing.T) {
 	require.Len(t, filtered, 3)
 }
 
-// 指标采集器的排队深度：共享组的排队数只能计一次，读取同样按作用域进行。
-func TestOpsMetricsCollector_QueueDepthCountsSharedGroupOnce(t *testing.T) {
+// 指标采集器的排队深度沿用按账号读取：共享并发账号排队时账号级计数照常维护，
+// 每个排队请求只在自己的账号下计一次，按账号求和就是正确的总队列深度。
+func TestOpsMetricsCollector_QueueDepthCountsSharedAccountWaitersPerAccount(t *testing.T) {
 	repo := &opsMetricsProjectionRepo{accountLoads: []AccountWithConcurrency{
-		{ID: 1, MaxConcurrency: 3, Scope: "shared:pool-a"},
-		{ID: 2, MaxConcurrency: 3, Scope: "shared:pool-a"},
-		{ID: 3, MaxConcurrency: 5, Scope: "account:3"},
+		{ID: 1, MaxConcurrency: 3},
+		{ID: 2, MaxConcurrency: 3},
+		{ID: 3, MaxConcurrency: 5},
 	}}
-	cache := &sharedCCOpsScopedCache{loads: map[string]*AccountLoadInfo{
-		"shared:pool-a": {WaitingCount: 4},
-		"account:3":     {WaitingCount: 2},
+	cache := &opsMetricsLoadCache{loads: map[int64]*AccountLoadInfo{
+		1: {WaitingCount: 2},
+		2: {WaitingCount: 1},
+		3: {WaitingCount: 4},
 	}}
 	svc := NewConcurrencyService(cache)
 	svc.SetAccountLoadBatchCacheTTL(0)
@@ -110,9 +112,6 @@ func TestOpsMetricsCollector_QueueDepthCountsSharedGroupOnce(t *testing.T) {
 	depth := collector.collectConcurrencyQueueDepth(context.Background())
 
 	require.NotNil(t, depth)
-	require.Equal(t, 6, *depth, "共享组的 4 个排队者只计一次")
-	require.ElementsMatch(t, []ScopedConcurrencyRequest{
-		{Scope: "shared:pool-a", MaxConcurrency: 3},
-		{Scope: "account:3", MaxConcurrency: 5},
-	}, cache.requests())
+	require.Equal(t, 7, *depth)
+	require.Equal(t, repo.accountLoads, cache.got, "轻量投影（三列，不含 extra）原样传给按账号读取")
 }

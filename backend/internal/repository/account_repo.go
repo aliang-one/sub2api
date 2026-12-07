@@ -2072,8 +2072,6 @@ func (r *accountRepository) ListSchedulableAccountLoads(ctx context.Context) ([]
 			dbaccount.FieldID,
 			dbaccount.FieldConcurrency,
 			dbaccount.FieldLoadFactor,
-			// 共享并发组需要 extra 里的组名与上限才能得出槽位作用域。
-			dbaccount.FieldExtra,
 		).
 		All(ctx)
 	if err != nil {
@@ -2086,16 +2084,11 @@ func (r *accountRepository) ListSchedulableAccountLoads(ctx context.Context) ([]
 			ID:          account.ID,
 			Concurrency: account.Concurrency,
 			LoadFactor:  account.LoadFactor,
-			Extra:       account.Extra,
 		}
-		load := service.AccountWithConcurrency{
+		loads = append(loads, service.AccountWithConcurrency{
 			ID:             account.ID,
 			MaxConcurrency: projection.EffectiveLoadFactor(),
-		}
-		if projection.IsSharedConcurrencyEnabled() {
-			load.Scope = projection.SlotScope()
-		}
-		loads = append(loads, load)
+		})
 	}
 	return loads, nil
 }

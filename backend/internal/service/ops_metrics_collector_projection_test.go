@@ -39,23 +39,12 @@ func (r *opsMetricsFallbackRepo) ListSchedulable(context.Context) ([]Account, er
 type opsMetricsLoadCache struct {
 	ConcurrencyCache
 	loads map[int64]*AccountLoadInfo
-	got   []ScopedConcurrencyRequest
+	got   []AccountWithConcurrency
 }
 
-func (c *opsMetricsLoadCache) GetScopedLoadBatch(_ context.Context, reqs []ScopedConcurrencyRequest) (map[string]*AccountLoadInfo, error) {
-	c.got = reqs
-	out := make(map[string]*AccountLoadInfo, len(reqs))
-	for _, req := range reqs {
-		if id, ok := accountIDFromTestSlotScope(req.Scope); ok {
-			if load := c.loads[id]; load != nil {
-				copied := *load
-				out[req.Scope] = &copied
-				continue
-			}
-		}
-		out[req.Scope] = &AccountLoadInfo{}
-	}
-	return out, nil
+func (c *opsMetricsLoadCache) GetAccountsLoadBatch(_ context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
+	c.got = accounts
+	return c.loads, nil
 }
 
 func TestCollectConcurrencyQueueDepthUsesProjectionAndPreservesFallbackResult(t *testing.T) {
@@ -104,13 +93,7 @@ func TestCollectConcurrencyQueueDepthUsesProjectionAndPreservesFallbackResult(t 
 	require.Equal(t, 1, projectionRepo.projectionCalls)
 	require.Zero(t, projectionRepo.listCalls)
 	require.Equal(t, 1, fallbackRepo.listCalls)
-	// 读取按作用域进行；轻量投影与回退路径得到相同的请求集合。
-	scopedRequests := []ScopedConcurrencyRequest{
-		{Scope: "account:11", MaxConcurrency: 7},
-		{Scope: "account:12", MaxConcurrency: 3},
-		{Scope: "account:13", MaxConcurrency: 1},
-	}
-	require.Equal(t, scopedRequests, projectionCache.got)
+	require.Equal(t, accountLoads, projectionCache.got)
 	require.Equal(t, fallbackCache.got, projectionCache.got)
 }
 
