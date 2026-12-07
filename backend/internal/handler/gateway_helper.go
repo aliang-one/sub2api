@@ -212,13 +212,24 @@ func (h *ConcurrencyHelper) DecrementWaitCount(ctx context.Context, userID int64
 }
 
 // IncrementAccountWaitCount increments the wait count for an account
-func (h *ConcurrencyHelper) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	return h.concurrencyService.IncrementAccountWaitCount(ctx, accountID, maxWait)
+// IncrementAccountWaitCount 递增账号级等待计数；传入 slotScope（共享并发组作用域）时，
+// 组级排队数同步递增并受同一 maxWait 约束。不传作用域时行为与原先完全一致。
+func (h *ConcurrencyHelper) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int, slotScope ...string) (bool, error) {
+	return h.concurrencyService.IncrementAccountWaitCountForScope(ctx, accountID, firstSlotScope(slotScope), maxWait)
 }
 
 // DecrementAccountWaitCount decrements the wait count for an account
-func (h *ConcurrencyHelper) DecrementAccountWaitCount(ctx context.Context, accountID int64) {
-	h.concurrencyService.DecrementAccountWaitCount(ctx, accountID)
+// DecrementAccountWaitCount 递减账号级等待计数；传入 slotScope 时组级排队数同步递减。
+func (h *ConcurrencyHelper) DecrementAccountWaitCount(ctx context.Context, accountID int64, slotScope ...string) {
+	h.concurrencyService.DecrementAccountWaitCountForScope(ctx, accountID, firstSlotScope(slotScope))
+}
+
+// firstSlotScope 取可选作用域参数；未传时返回空串，服务层按独立账号处理。
+func firstSlotScope(slotScope []string) string {
+	if len(slotScope) > 0 {
+		return slotScope[0]
+	}
+	return ""
 }
 
 // TryAcquireUserSlot 尝试立即获取用户并发槽位。
