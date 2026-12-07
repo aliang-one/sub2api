@@ -255,8 +255,13 @@ type ConcurrencyService struct {
 	accountLoadGroup    singleflight.Group
 }
 
+// cachedAccountLoadBatch 是负载批量读取的缓存条目，两种键互斥（作用域路径的键带
+// "scoped:" 前缀）：legacy 路径按账号存 loadMap；作用域路径只存 scope 维度的原始结果
+// scopedMap，按账号展开在缓存外完成——同组的请求候选子集可以不同，缓存值不能绑定
+// 某个调用方的账号。
 type cachedAccountLoadBatch struct {
 	loadMap   map[int64]*AccountLoadInfo
+	scopedMap map[string]*AccountLoadInfo
 	expiresAt time.Time
 }
 
@@ -709,11 +714,14 @@ func (s *ConcurrencyService) getAccountsLoadBatchFreshScoped(ctx context.Context
 }
 
 // dedupeScopedLoadRequests 按 scope 去重并按 scope 排序，使相同的请求集合得到稳定的缓存键。
+// 同一 scope 带着不同上限只可能来自脏数据（写入口校验同组上限一致）：取最小的正数上限，
+// 分母不随 map 遍历顺序抖动，缓存键才稳定；没有正数上限时保持 0。
 func dedupeScopedLoadRequests(scopes map[int64]string, maxConcurrency map[int64]int) []ScopedConcurrencyRequest {
 	unique := make(map[string]int, len(scopes))
 	for accountID, scope := range scopes {
-		if limit, ok := unique[scope]; !ok || limit <= 0 {
-			unique[scope] = maxConcurrency[accountID]
+		limit := maxConcurrency[accountID]
+		if current, ok := unique[scope]; !ok || (limit > 0 && (current <= 0 || limit < current)) {
+			unique[scope] = limit
 		}
 	}
 	reqs := make([]ScopedConcurrencyRequest, 0, len(unique))
@@ -746,43 +754,47 @@ func (s *ConcurrencyService) getAccountsLoadBatchScoped(ctx context.Context, sco
 
 	ttl := time.Duration(s.accountLoadCacheTTL.Load())
 	if !allowCache || ttl <= 0 {
-		return s.fetchAccountsLoadBatchScoped(ctx, scopes, reqs)
+		scopedMap, err := s.fetchScopedLoadBatch(ctx, reqs)
+		if err != nil {
+			return nil, err
+		}
+		return expandScopedLoadMap(scopedMap, scopes), nil
 	}
 
+	// 缓存里只保存 scope 维度的结果：缓存键由作用域与上限派生，同组的两个请求
+	// 候选子集可以不同，按账号回填必须在缓存外、用调用方自己的 scopes 完成。
 	key := scopedLoadBatchCacheKey(reqs)
-	if cached, ok := s.getCachedAccountLoadBatch(key, time.Now()); ok {
-		return cloneAccountLoadMap(cached), nil
+	if scopedMap, ok := s.getCachedScopedLoadBatch(key, time.Now()); ok {
+		return expandScopedLoadMap(scopedMap, scopes), nil
 	}
 
 	value, err, _ := s.accountLoadGroup.Do(key, func() (any, error) {
 		now := time.Now()
-		if cached, ok := s.getCachedAccountLoadBatch(key, now); ok {
-			return cached, nil
+		if scopedMap, ok := s.getCachedScopedLoadBatch(key, now); ok {
+			return scopedMap, nil
 		}
-		loadMap, fetchErr := s.fetchAccountsLoadBatchScoped(ctx, scopes, reqs)
+		scopedMap, fetchErr := s.fetchScopedLoadBatch(ctx, reqs)
 		if fetchErr != nil {
 			return nil, fetchErr
 		}
-		cached := cloneAccountLoadMap(loadMap)
-		s.storeCachedAccountLoadBatch(key, cached, now.Add(ttl))
+		cached := cloneScopedLoadMap(scopedMap)
+		s.storeCachedScopedLoadBatch(key, cached, now.Add(ttl))
 		return cached, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	loadMap, _ := value.(map[int64]*AccountLoadInfo)
-	if loadMap == nil {
+	scopedMap, _ := value.(map[string]*AccountLoadInfo)
+	if scopedMap == nil {
 		return map[int64]*AccountLoadInfo{}, nil
 	}
-	// 缓存里保存的是共享副本，返回给调用方的必须是拷贝。
-	return cloneAccountLoadMap(loadMap), nil
+	return expandScopedLoadMap(scopedMap, scopes), nil
 }
 
-// fetchAccountsLoadBatchScoped 回源读取作用域负载：使用不随请求取消的独立上下文并限制超时，
-// 然后把 scope 维度的结果按账号回填 AccountID。
-func (s *ConcurrencyService) fetchAccountsLoadBatchScoped(ctx context.Context, scopes map[int64]string, reqs []ScopedConcurrencyRequest) (map[int64]*AccountLoadInfo, error) {
+// fetchScopedLoadBatch 回源读取作用域负载：使用不随请求取消的独立上下文并限制超时。
+func (s *ConcurrencyService) fetchScopedLoadBatch(ctx context.Context, reqs []ScopedConcurrencyRequest) (map[string]*AccountLoadInfo, error) {
 	if len(reqs) == 0 {
-		return map[int64]*AccountLoadInfo{}, nil
+		return map[string]*AccountLoadInfo{}, nil
 	}
 	baseCtx := context.Background()
 	if ctx != nil {
@@ -790,15 +802,15 @@ func (s *ConcurrencyService) fetchAccountsLoadBatchScoped(ctx context.Context, s
 	}
 	redisCtx, cancel := context.WithTimeout(baseCtx, accountLoadBatchFetchTimeout)
 	defer cancel()
+	return s.cache.GetScopedLoadBatch(redisCtx, reqs)
+}
 
-	result, err := s.cache.GetScopedLoadBatch(redisCtx, reqs)
-	if err != nil {
-		return nil, err
-	}
-
+// expandScopedLoadMap 把 scope 维度的负载按调用方的账号展开并回填 AccountID。
+// 每个条目都是拷贝：缓存条目在调用方之间共享，不能被调用方修改。作用域读不到结果时按空负载处理。
+func expandScopedLoadMap(scopedMap map[string]*AccountLoadInfo, scopes map[int64]string) map[int64]*AccountLoadInfo {
 	loadMap := make(map[int64]*AccountLoadInfo, len(scopes))
 	for accountID, scope := range scopes {
-		if info, ok := result[scope]; ok && info != nil {
+		if info, ok := scopedMap[scope]; ok && info != nil {
 			copied := *info
 			copied.AccountID = accountID
 			loadMap[accountID] = &copied
@@ -806,7 +818,19 @@ func (s *ConcurrencyService) fetchAccountsLoadBatchScoped(ctx context.Context, s
 			loadMap[accountID] = &AccountLoadInfo{AccountID: accountID}
 		}
 	}
-	return loadMap, nil
+	return loadMap
+}
+
+func cloneScopedLoadMap(scopedMap map[string]*AccountLoadInfo) map[string]*AccountLoadInfo {
+	clone := make(map[string]*AccountLoadInfo, len(scopedMap))
+	for scope, loadInfo := range scopedMap {
+		if loadInfo == nil {
+			continue
+		}
+		copied := *loadInfo
+		clone[scope] = &copied
+	}
+	return clone
 }
 
 func (s *ConcurrencyService) getAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency, allowCache bool) (map[int64]*AccountLoadInfo, error) {
@@ -864,11 +888,28 @@ func (s *ConcurrencyService) fetchAccountsLoadBatch(ctx context.Context, account
 }
 
 func (s *ConcurrencyService) getCachedAccountLoadBatch(key string, now time.Time) (map[int64]*AccountLoadInfo, bool) {
+	cached, ok := s.peekCachedAccountLoadBatch(key, now)
+	if !ok || cached.loadMap == nil {
+		return nil, false
+	}
+	return cached.loadMap, true
+}
+
+// getCachedScopedLoadBatch 返回缓存的 scope 维度负载。条目在调用方之间共享，只能读。
+func (s *ConcurrencyService) getCachedScopedLoadBatch(key string, now time.Time) (map[string]*AccountLoadInfo, bool) {
+	cached, ok := s.peekCachedAccountLoadBatch(key, now)
+	if !ok || cached.scopedMap == nil {
+		return nil, false
+	}
+	return cached.scopedMap, true
+}
+
+func (s *ConcurrencyService) peekCachedAccountLoadBatch(key string, now time.Time) (cachedAccountLoadBatch, bool) {
 	s.accountLoadCacheMu.RLock()
 	cached, ok := s.accountLoadCache[key]
 	s.accountLoadCacheMu.RUnlock()
 	if !ok {
-		return nil, false
+		return cachedAccountLoadBatch{}, false
 	}
 	if !now.Before(cached.expiresAt) {
 		s.accountLoadCacheMu.Lock()
@@ -876,12 +917,20 @@ func (s *ConcurrencyService) getCachedAccountLoadBatch(key string, now time.Time
 			delete(s.accountLoadCache, key)
 		}
 		s.accountLoadCacheMu.Unlock()
-		return nil, false
+		return cachedAccountLoadBatch{}, false
 	}
-	return cached.loadMap, true
+	return cached, true
 }
 
 func (s *ConcurrencyService) storeCachedAccountLoadBatch(key string, loadMap map[int64]*AccountLoadInfo, expiresAt time.Time) {
+	s.storeCachedAccountLoadBatchEntry(key, cachedAccountLoadBatch{loadMap: loadMap, expiresAt: expiresAt})
+}
+
+func (s *ConcurrencyService) storeCachedScopedLoadBatch(key string, scopedMap map[string]*AccountLoadInfo, expiresAt time.Time) {
+	s.storeCachedAccountLoadBatchEntry(key, cachedAccountLoadBatch{scopedMap: scopedMap, expiresAt: expiresAt})
+}
+
+func (s *ConcurrencyService) storeCachedAccountLoadBatchEntry(key string, entry cachedAccountLoadBatch) {
 	s.accountLoadCacheMu.Lock()
 	if s.accountLoadCache == nil {
 		s.accountLoadCache = make(map[string]cachedAccountLoadBatch)
@@ -900,10 +949,7 @@ func (s *ConcurrencyService) storeCachedAccountLoadBatch(key string, loadMap map
 			}
 		}
 	}
-	s.accountLoadCache[key] = cachedAccountLoadBatch{
-		loadMap:   loadMap,
-		expiresAt: expiresAt,
-	}
+	s.accountLoadCache[key] = entry
 	s.accountLoadCacheMu.Unlock()
 }
 
