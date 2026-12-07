@@ -704,12 +704,10 @@ func (h *AccountHandler) List(c *gin.Context) {
 	// 共享并发账号读组键 concurrency:shared:{group}，否则共享组账号恒显示 0。
 	plainAccountIDs := make([]int64, 0, len(accounts))
 	sharedScopes := make(map[int64]string)
-	sharedScopeLimits := make(map[int64]int)
 	for i := range accounts {
 		acc := &accounts[i]
 		if acc.IsSharedConcurrencyEnabled() {
 			sharedScopes[acc.ID] = acc.SlotScope()
-			sharedScopeLimits[acc.ID] = acc.SlotMaxConcurrency()
 		} else {
 			plainAccountIDs = append(plainAccountIDs, acc.ID)
 		}
@@ -743,7 +741,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 			}
 		}
 		if len(sharedScopes) > 0 {
-			if sharedCounts, scErr := h.concurrencyService.GetScopedConcurrencyBatch(c.Request.Context(), sharedScopes, sharedScopeLimits); scErr == nil && sharedCounts != nil {
+			if sharedCounts, scErr := h.concurrencyService.GetScopedConcurrencyBatch(c.Request.Context(), sharedScopes); scErr == nil && sharedCounts != nil {
 				for id, count := range sharedCounts {
 					concurrencyCounts[id] = count
 				}

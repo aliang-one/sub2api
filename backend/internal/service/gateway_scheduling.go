@@ -1194,13 +1194,6 @@ func (s *GatewayService) isAccountInGroup(account *Account, groupID *int64) bool
 	return false
 }
 
-func (s *GatewayService) tryAcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int) (*AcquireResult, error) {
-	if s.concurrencyService == nil {
-		return &AcquireResult{Acquired: true, ReleaseFunc: func() {}}, nil
-	}
-	return s.concurrencyService.AcquireAccountSlot(ctx, accountID, maxConcurrency)
-}
-
 // tryAcquireAccountSlotScoped 是共享并发感知的抢槽入口：
 // 通过 account.SlotScope() 决定槽位键（独立 account:{id} / 共享 shared:{group}）与上限。
 func (s *GatewayService) tryAcquireAccountSlotScoped(ctx context.Context, account *Account) (*AcquireResult, error) {

@@ -1537,13 +1537,6 @@ func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, grou
 	return accounts, nil
 }
 
-func (s *OpenAIGatewayService) tryAcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int) (*AcquireResult, error) {
-	if s.concurrencyService == nil {
-		return &AcquireResult{Acquired: true, ReleaseFunc: func() {}}, nil
-	}
-	return s.concurrencyService.AcquireAccountSlot(ctx, accountID, maxConcurrency)
-}
-
 // tryAcquireAccountSlotScoped 是共享并发感知的抢槽入口（OpenAI 侧）：
 // 共享组账号落到共享槽位键 shared:{group}，其余保持独立账号槽位。
 func (s *OpenAIGatewayService) tryAcquireAccountSlotScoped(ctx context.Context, account *Account) (*AcquireResult, error) {

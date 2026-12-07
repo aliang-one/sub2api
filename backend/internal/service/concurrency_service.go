@@ -1004,10 +1004,9 @@ func (s *ConcurrencyService) GetAccountConcurrencyBatch(ctx context.Context, acc
 	return s.cache.GetAccountConcurrencyBatch(redisCtx, accountIDs)
 }
 
-// GetScopedConcurrencyBatch 批量获取作用域槽位计数（共享并发展示用）。
+// GetScopedConcurrencyBatch 批量获取作用域的当前占用（槽位 + Live 租约），管理端列表展示用。
 // scopes[accountID] = "account:{id}" 或 "shared:{group}"；同组账号返回相同的共享计数。
-// maxConcurrency 参数保留接口兼容性（当前 ZCARD 不需要分母）。
-func (s *ConcurrencyService) GetScopedConcurrencyBatch(ctx context.Context, scopes map[int64]string, _ map[int64]int) (map[int64]int, error) {
+func (s *ConcurrencyService) GetScopedConcurrencyBatch(ctx context.Context, scopes map[int64]string) (map[int64]int, error) {
 	if len(scopes) == 0 {
 		return map[int64]int{}, nil
 	}
