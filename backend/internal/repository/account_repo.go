@@ -2862,12 +2862,76 @@ func (r *accountRepository) AutoPauseExpiredAccounts(ctx context.Context, now ti
 	return int64(len(accountIDs)), nil
 }
 
+// stripSharedConcurrencyClearMarker 在更新载荷要求关闭共享并发时移除两个键并返回 true：
+// 合并写入的路径无法靠「删掉键」表达关闭，清除标记本身也不能落库。
+func stripSharedConcurrencyClearMarker(updates map[string]any) bool {
+	if !service.SharedConcurrencyClearRequested(updates) {
+		return false
+	}
+	delete(updates, "shared_concurrency_group")
+	delete(updates, "shared_concurrency_limit")
+	return true
+}
+
+// withSharedConcurrencyClear 在 JSONB 合并表达式之后追加对两个共享并发键的删除；
+// 必须作用在合并之后的表达式上，才能删掉库里已有的键。
+func withSharedConcurrencyClear(extraExpression string, clear bool) string {
+	if !clear {
+		return extraExpression
+	}
+	return "(" + extraExpression + ") - 'shared_concurrency_group' - 'shared_concurrency_limit'"
+}
+
+// LookupSharedConcurrencyGroup 返回启用了指定共享并发组的账号（排除 excludeAccountIDs），
+// 供服务层校验同组上限一致。排除在 Go 侧完成：一个组通常只有个位数的账号。
+func (r *accountRepository) LookupSharedConcurrencyGroup(ctx context.Context, group string, excludeAccountIDs []int64) ([]service.SharedConcurrencyGroupMember, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.LookupSharedConcurrencyGroup(ctx, group, excludeAccountIDs)
+	}
+	group = strings.TrimSpace(group)
+	if group == "" {
+		return nil, nil
+	}
+	client := clientFromContext(ctx, r.client)
+	// 上限只接受纯整数；非法值按 0（未启用）处理，避免 ::int 转换让整个查询失败。
+	rows, err := client.QueryContext(ctx, `
+		SELECT id, name,
+			CASE WHEN COALESCE(extra->>'shared_concurrency_limit', '') ~ '^\s*\d+\s*$'
+				THEN (extra->>'shared_concurrency_limit')::int ELSE 0 END
+		FROM accounts
+		WHERE deleted_at IS NULL AND extra->>'shared_concurrency_group' = $1
+		ORDER BY id`, group)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	excluded := make(map[int64]struct{}, len(excludeAccountIDs))
+	for _, id := range excludeAccountIDs {
+		excluded[id] = struct{}{}
+	}
+	members := make([]service.SharedConcurrencyGroupMember, 0, 4)
+	for rows.Next() {
+		var member service.SharedConcurrencyGroupMember
+		if err := rows.Scan(&member.ID, &member.Name, &member.Limit); err != nil {
+			return nil, err
+		}
+		if _, skip := excluded[member.ID]; skip {
+			continue
+		}
+		members = append(members, member)
+	}
+	return members, rows.Err()
+}
+
 func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates map[string]any) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.UpdateExtra(ctx, id, updates)
 	}
 	updates = stripCodexFingerprintSeedFromExtraUpdate(updates)
-	if len(updates) == 0 {
+	// 关闭共享并发只体现为「合并后删除两个键」，载荷本身可以为空。
+	clearSharedConcurrency := stripSharedConcurrencyClearMarker(updates)
+	if len(updates) == 0 && !clearSharedConcurrency {
 		return nil
 	}
 
@@ -2878,7 +2942,7 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	}
 
 	clearProbeSnapshot := upstreamBillingProbeExplicitlyDisabled(updates) || upstreamBillingProbeSnapshotClearRequested(updates)
-	durableSchedulerChange := shouldEnqueueSchedulerOutboxForExtraUpdates(updates) || clearProbeSnapshot
+	durableSchedulerChange := shouldEnqueueSchedulerOutboxForExtraUpdates(updates) || clearProbeSnapshot || clearSharedConcurrency
 	baseCtx := ctx
 	contextTx := dbent.TxFromContext(ctx)
 	client := clientFromContext(ctx, r.client)
@@ -2899,6 +2963,7 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	if clearProbeSnapshot {
 		extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe'"
 	}
+	extraExpression = withSharedConcurrencyClear(extraExpression, clearSharedConcurrency)
 	if service.ShouldEnsureCodexFingerprintSeedForExtraUpdates(updates) {
 		extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
 	}
@@ -3266,6 +3331,8 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(opencodeGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
 		extraExpression := "COALESCE(extra, '{}'::jsonb)"
 		if len(updates.Extra) > 0 {
+			// 关闭共享并发：清除标记不进入合并载荷，改为合并后删除两个键。
+			clearSharedConcurrency := stripSharedConcurrencyClearMarker(updates.Extra)
 			payload, err := json.Marshal(updates.Extra)
 			if err != nil {
 				return 0, err
@@ -3279,6 +3346,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			if ollamaCloudUsageSnapshotClearRequested(updates.Extra) {
 				extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
 			}
+			extraExpression = withSharedConcurrencyClear(extraExpression, clearSharedConcurrency)
 		}
 		eligibleAccount := "platform IN (" + ollamaCloudUsagePlatformsSQL + ") AND type = 'apikey'"
 		groupIdentityChanged := ""

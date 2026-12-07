@@ -479,6 +479,12 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 }
 
 func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error) {
+	if err := SanitizeSharedConcurrencyExtra(input.Extra); err != nil {
+		return nil, err
+	}
+	if err := validateSharedConcurrencyGroupLimit(ctx, s.accountRepo, nil, input.Extra); err != nil {
+		return nil, err
+	}
 	accountExtra, err := normalizeOpenAILongContextBillingExtra(input.Platform, input.Extra)
 	if err != nil {
 		return nil, err
@@ -586,6 +592,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	}
 	var normalizedExtra map[string]any
 	if input.Extra != nil {
+		if err := SanitizeSharedConcurrencyExtra(input.Extra); err != nil {
+			return nil, err
+		}
 		normalizedExtra, err = normalizeOpenAILongContextBillingUpdateExtra(account, input)
 		if err != nil {
 			return nil, err
@@ -603,6 +612,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			return nil, err
 		}
 		if err := ValidateUpstreamRequestIDHeaderExtra(normalizedExtra); err != nil {
+			return nil, err
+		}
+		if err := validateSharedConcurrencyGroupLimit(ctx, s.accountRepo, []int64{account.ID}, normalizedExtra); err != nil {
 			return nil, err
 		}
 	}
@@ -713,6 +725,11 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			if v, ok := account.Extra[key]; ok {
 				normalizedExtra[key] = v
 			}
+		}
+		// 整体替换 extra：空字符串是显式关闭共享并发的清除标记，不能落库。
+		if SharedConcurrencyClearRequested(normalizedExtra) {
+			delete(normalizedExtra, sharedConcurrencyExtraGroup)
+			delete(normalizedExtra, sharedConcurrencyExtraLimit)
 		}
 		normalizedExtra = prepareCodexFingerprintExtraForUpdate(account, normalizedExtra)
 		account.Extra = normalizedExtra
@@ -933,6 +950,12 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 // UpdateAccountExtra 仅对 Extra JSONB 做 key 级合并，避免覆盖其它运行态键
 // （如 model_rate_limits / passive_usage_* 等）。
 func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, updates map[string]any) error {
+	if err := SanitizeSharedConcurrencyExtra(updates); err != nil {
+		return err
+	}
+	if err := validateSharedConcurrencyGroupLimit(ctx, s.accountRepo, []int64{id}, updates); err != nil {
+		return err
+	}
 	updates = sanitizedCodexFingerprintExtraUpdates(updates)
 	updates = stripOpenAIAutoResetCreditManagedExtra(updates, true)
 	delete(updates, UpstreamBillingProbeEnabledExtraKey)
@@ -972,6 +995,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	delete(input.Extra, OllamaCloudUsageSnapshotExtraKey)
 	delete(input.Extra, OpenCodeGoUsageAutoRefreshExtraKey)
 	delete(input.Extra, OpenCodeGoUsageSnapshotExtraKey)
+	if err := SanitizeSharedConcurrencyExtra(input.Extra); err != nil {
+		return nil, err
+	}
 
 	if len(input.AccountIDs) == 0 && input.Filters != nil {
 		accountIDs, err := s.resolveBulkUpdateTargetIDs(ctx, input.Filters)
@@ -979,6 +1005,10 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			return nil, err
 		}
 		input.AccountIDs = accountIDs
+	}
+	// 批量目标会一起改成新上限，校验同组一致性时把它们排除在外。
+	if err := validateSharedConcurrencyGroupLimit(ctx, s.accountRepo, input.AccountIDs, input.Extra); err != nil {
+		return nil, err
 	}
 
 	result := &BulkUpdateAccountsResult{

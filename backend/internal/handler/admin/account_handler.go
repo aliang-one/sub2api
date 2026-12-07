@@ -455,13 +455,15 @@ func (h *AccountHandler) scoreOpenAIAccountSchedulerPool(ctx context.Context, ac
 
 // fetchOpenAIAccountLoadMap 一次性批查给定 OpenAI 账号的负载数据；
 // 失败时记录日志并返回空表（分数按零负载计算，属可接受降级）。
+// 按槽位作用域读取：共享并发组账号读组键（同组只发一次请求），否则它们在预览里恒为 0 负载。
 func (h *AccountHandler) fetchOpenAIAccountLoadMap(ctx context.Context, openAIAccounts []*service.Account) map[int64]*service.AccountLoadInfo {
 	loadMap := map[int64]*service.AccountLoadInfo{}
 	if h.concurrencyService == nil || len(openAIAccounts) == 0 {
 		return loadMap
 	}
 	seen := make(map[int64]struct{}, len(openAIAccounts))
-	loadReq := make([]service.AccountWithConcurrency, 0, len(openAIAccounts))
+	scopes := make(map[int64]string, len(openAIAccounts))
+	limits := make(map[int64]int, len(openAIAccounts))
 	for _, account := range openAIAccounts {
 		if account == nil {
 			continue
@@ -470,12 +472,10 @@ func (h *AccountHandler) fetchOpenAIAccountLoadMap(ctx context.Context, openAIAc
 			continue
 		}
 		seen[account.ID] = struct{}{}
-		loadReq = append(loadReq, service.AccountWithConcurrency{
-			ID:             account.ID,
-			MaxConcurrency: account.EffectiveLoadFactor(),
-		})
+		scopes[account.ID] = account.SlotScope()
+		limits[account.ID] = account.EffectiveLoadFactor()
 	}
-	if batchLoad, err := h.concurrencyService.GetAccountsLoadBatch(ctx, loadReq); err != nil {
+	if batchLoad, err := h.concurrencyService.GetAccountsLoadBatchScoped(ctx, scopes, limits); err != nil {
 		slog.Warn("openai_scheduler_score_load_batch_failed", "error", err)
 	} else if batchLoad != nil {
 		loadMap = batchLoad
@@ -1052,7 +1052,6 @@ func (h *AccountHandler) Create(c *gin.Context) {
 	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
-	sanitizeSharedConcurrencyExtra(req.Extra)
 
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
@@ -1191,7 +1190,6 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
-	sanitizeSharedConcurrencyExtra(req.Extra)
 
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
@@ -2351,7 +2349,6 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
-	sanitizeSharedConcurrencyExtra(req.Extra)
 
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
@@ -3400,38 +3397,6 @@ func (h *AccountHandler) GetAntigravityDefaultModelMapping(c *gin.Context) {
 
 // sanitizeExtraBaseRPM 对 extra map 中的 base_rpm 值进行范围校验和归一化。
 // 负值归零，超过 10000 截断为 10000。extra 为 nil 或不含 base_rpm 时无操作。
-// sanitizeSharedConcurrencyExtra 规范化共享并发 extra 字段：
-// group 为空字符串视为关闭共享并发（同时清掉 limit）；开启时 limit 钳制到 [1, 10000]。
-func sanitizeSharedConcurrencyExtra(extra map[string]any) {
-	if extra == nil {
-		return
-	}
-	raw, ok := extra["shared_concurrency_group"]
-	if !ok {
-		return
-	}
-	group, _ := raw.(string)
-	group = strings.TrimSpace(group)
-	if group == "" {
-		delete(extra, "shared_concurrency_group")
-		delete(extra, "shared_concurrency_limit")
-		return
-	}
-	extra["shared_concurrency_group"] = group
-	if limitRaw, ok := extra["shared_concurrency_limit"]; ok {
-		limit := service.ParseExtraInt(limitRaw)
-		if limit < 1 {
-			limit = 1
-		} else if limit > 10000 {
-			limit = 10000
-		}
-		extra["shared_concurrency_limit"] = limit
-	} else {
-		// 有组无上限视为配置不完整：移除 group 让共享并发不生效。
-		delete(extra, "shared_concurrency_group")
-	}
-}
-
 func sanitizeExtraBaseRPM(extra map[string]any) {
 	if extra == nil {
 		return
