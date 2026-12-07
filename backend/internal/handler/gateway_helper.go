@@ -290,6 +290,18 @@ func tryAcquireAccountSlotScoped(ctx context.Context, h *ConcurrencyHelper, acco
 	return nil, false, fmt.Errorf("account is nil")
 }
 
+// accountSlotAcquireParams 返回在已选账号上（重新）抢槽时使用的作用域与上限。
+// 两者必须成对：WaitPlan 只在其作用域与账号当前作用域一致时才被采纳，否则回退到账号自身的
+// SlotScope / SlotMaxConcurrency，避免出现「共享键 + 按账号上限」这种放大甚至架空组上限的组合。
+func accountSlotAcquireParams(account *service.Account, waitPlan *service.AccountWaitPlan) (string, int) {
+	scope := account.SlotScope()
+	limit := account.SlotMaxConcurrency()
+	if waitPlan != nil && waitPlan.MaxConcurrency > 0 && waitPlan.SlotScope == scope {
+		limit = waitPlan.MaxConcurrency
+	}
+	return scope, limit
+}
+
 // AcquireUserSlotWithWait acquires a user concurrency slot, waiting if necessary.
 // For streaming requests, sends ping events during the wait.
 // streamStarted is updated if streaming response has begun.
@@ -384,7 +396,7 @@ func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string,
 }
 
 // waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
-// slotScope 非空时按作用域抢槽（共享并发组）；否则按 slotType+id 的原有路径。
+// slotScope 为 "shared:{group}" 时按共享并发组的作用域键抢槽；其余情况按 slotType+id 的原有路径。
 func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool, slotScope ...string) (func(), error) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
@@ -398,7 +410,9 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 		if slotType == "user" {
 			return h.concurrencyService.AcquireUserSlot(ctx, id, maxConcurrency)
 		}
-		if scope != "" {
+		// 只有共享并发组才换键抢槽；独立账号的 scope 形如 "account:{id}"，必须继续走原有的
+		// 按账号路径，保持 concurrency:account:{id} 与账号活跃索引的维护和特性引入前完全一致。
+		if strings.HasPrefix(scope, "shared:") {
 			return h.concurrencyService.AcquireAccountSlotScoped(ctx, scope, maxConcurrency)
 		}
 		return h.concurrencyService.AcquireAccountSlot(ctx, id, maxConcurrency)

@@ -2913,12 +2913,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		account := selection.Account
-		accountMaxConcurrency := account.Concurrency
-		accountSlotScope := account.SlotScope()
-		if selection.WaitPlan != nil && selection.WaitPlan.MaxConcurrency > 0 {
-			accountMaxConcurrency = selection.WaitPlan.MaxConcurrency
-			accountSlotScope = selection.WaitPlan.SlotScope
-		}
+		// 作用域与上限成对解析：turn 级重抢沿用同一对，不能把共享作用域配给按账号并发。
+		accountSlotScope, accountMaxConcurrency := accountSlotAcquireParams(account, selection.WaitPlan)
 		// 终检、准入后绑定与后续 turn 级复核都使用选号结果携带的门（composite
 		// 等跨分组调度的门只存在于调度栈局部 ctx）；准入成功后并入连接 ctx。
 		admissionCtx := service.ContextWithSelectionProfitGate(ctx, selection)
