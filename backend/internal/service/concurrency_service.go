@@ -593,6 +593,10 @@ func (s *ConcurrencyService) DecrementWaitCount(ctx context.Context, userID int6
 }
 
 // IncrementAccountWaitCount increments the wait queue counter for an account.
+//
+// Deprecated: 网关排队请改用 AcquireAccountWaitCount。这个旧入口在计数器故障时放行，
+// 却不告诉调用方"这次有没有真的计上数"，释放时无从知道该不该递减（见 AcquireAccountWaitCount
+// 的说明）；它只为存量调用方与既有测试保留。
 func (s *ConcurrencyService) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
 	if s.cache == nil {
 		return true, nil
