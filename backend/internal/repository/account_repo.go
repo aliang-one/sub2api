@@ -2893,10 +2893,12 @@ func (r *accountRepository) LookupSharedConcurrencyGroup(ctx context.Context, gr
 		return nil, nil
 	}
 	client := clientFromContext(ctx, r.client)
-	// 上限只接受纯整数；非法值按 0（未启用）处理，避免 ::int 转换让整个查询失败。
+	// 上限只接受纯整数；非法值按 0（未启用）处理。数字最多 5 位：一定能放进 int4，
+	// 而合法上限不超过 10000，更长的数字串只可能是绕过校验写进去的脏值——
+	// 查询读的是同组的全部账号，不能让一个脏值把整条查询（以及之后所有写入）带崩。
 	rows, err := client.QueryContext(ctx, `
 		SELECT id, name,
-			CASE WHEN COALESCE(extra->>'shared_concurrency_limit', '') ~ '^\s*\d+\s*$'
+			CASE WHEN COALESCE(extra->>'shared_concurrency_limit', '') ~ '^\s*\d{1,5}\s*$'
 				THEN (extra->>'shared_concurrency_limit')::int ELSE 0 END
 		FROM accounts
 		WHERE deleted_at IS NULL AND extra->>'shared_concurrency_group' = $1
