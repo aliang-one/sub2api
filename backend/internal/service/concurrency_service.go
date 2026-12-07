@@ -628,43 +628,61 @@ func (s *ConcurrencyService) GetAccountWaitingCount(ctx context.Context, account
 	return s.cache.GetAccountWaitingCount(ctx, accountID)
 }
 
-// IncrementAccountWaitCountForScope 递增账号级等待计数；共享并发组的账号同时递增组级计数。
-// 组级排队已满时回滚账号计数并返回 false，使 MaxWaiting 对整个组生效。
-// scope 为空或非共享作用域时，行为与 IncrementAccountWaitCount 完全一致。
-func (s *ConcurrencyService) IncrementAccountWaitCountForScope(ctx context.Context, accountID int64, scope string, maxWait int) (bool, error) {
+// AccountWaitCountRelease 释放一次排队计数。恒非 nil、可重复调用（只生效一次），
+// 并且只递减这次真正递增过的计数器。
+type AccountWaitCountRelease func()
+
+// AcquireAccountWaitCount 递增账号级排队计数并返回对应的释放函数。
+// 共享并发组的账号同时递增组级计数，并受同一 maxWait 约束：组级排队已满时回滚账号级计数，
+// 返回 counted=false。
+// 任何一级计数器故障都放行（counted=true），但释放只回滚真正成功的部分：递增失败后仍去
+// 递减，会吃掉其它排队者的名额，让 MaxWaiting 多放行一个请求，直到队列排空才恢复。
+// scope 为空或非共享作用域时只动账号级计数，与特性引入前一致。
+func (s *ConcurrencyService) AcquireAccountWaitCount(ctx context.Context, accountID int64, scope string, maxWait int) (AccountWaitCountRelease, bool, error) {
 	if s.cache == nil {
-		return true, nil
+		return func() {}, true, nil
 	}
-	counted, err := s.IncrementAccountWaitCount(ctx, accountID, maxWait)
-	if err != nil || !counted {
-		return counted, err
-	}
-	if !strings.HasPrefix(scope, "shared:") {
-		return true, nil
-	}
-	sharedCounted, err := s.cache.IncrementSharedWaitCount(ctx, scope, maxWait)
+
+	accountCounted, err := s.cache.IncrementAccountWaitCount(ctx, accountID, maxWait)
 	if err != nil {
-		// 与账号级计数一样失败放行，不让计数器故障阻断请求。
-		logger.LegacyPrintf("service.concurrency", "Warning: increment shared wait count failed for %s: %v", scope, err)
-		return true, nil
+		logger.LegacyPrintf("service.concurrency", "Warning: increment wait count failed for account %d: %v", accountID, err)
+		return func() {}, true, nil
 	}
-	if !sharedCounted {
-		s.DecrementAccountWaitCount(ctx, accountID)
-		return false, nil
+	if !accountCounted {
+		return func() {}, false, nil
 	}
-	return true, nil
+
+	groupCounted := false
+	if strings.HasPrefix(scope, "shared:") {
+		sharedCounted, err := s.cache.IncrementSharedWaitCount(ctx, scope, maxWait)
+		switch {
+		case err != nil:
+			logger.LegacyPrintf("service.concurrency", "Warning: increment shared wait count failed for %s: %v", scope, err)
+		case !sharedCounted:
+			s.DecrementAccountWaitCount(ctx, accountID)
+			return func() {}, false, nil
+		default:
+			groupCounted = true
+		}
+	}
+	return s.accountWaitCountRelease(accountID, scope, groupCounted), true, nil
 }
 
-// DecrementAccountWaitCountForScope 递减账号级等待计数；共享并发组的账号同时递减组级计数。
-func (s *ConcurrencyService) DecrementAccountWaitCountForScope(ctx context.Context, accountID int64, scope string) {
-	s.DecrementAccountWaitCount(ctx, accountID)
-	if s.cache == nil || !strings.HasPrefix(scope, "shared:") {
-		return
-	}
-	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := s.cache.DecrementSharedWaitCount(bgCtx, scope); err != nil {
-		logger.LegacyPrintf("service.concurrency", "Warning: decrement shared wait count failed for %s: %v", scope, err)
+// accountWaitCountRelease 用不随请求取消的独立上下文递减，客户端断开也不会漏减。
+func (s *ConcurrencyService) accountWaitCountRelease(accountID int64, scope string, groupCounted bool) AccountWaitCountRelease {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.DecrementAccountWaitCount(context.Background(), accountID)
+			if !groupCounted {
+				return
+			}
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.cache.DecrementSharedWaitCount(bgCtx, scope); err != nil {
+				logger.LegacyPrintf("service.concurrency", "Warning: decrement shared wait count failed for %s: %v", scope, err)
+			}
+		})
 	}
 }
 

@@ -211,17 +211,12 @@ func (h *ConcurrencyHelper) DecrementWaitCount(ctx context.Context, userID int64
 	h.concurrencyService.DecrementWaitCount(ctx, userID)
 }
 
-// IncrementAccountWaitCount increments the wait count for an account
-// IncrementAccountWaitCount 递增账号级等待计数；传入 slotScope（共享并发组作用域）时，
-// 组级排队数同步递增并受同一 maxWait 约束。不传作用域时行为与原先完全一致。
-func (h *ConcurrencyHelper) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int, slotScope ...string) (bool, error) {
-	return h.concurrencyService.IncrementAccountWaitCountForScope(ctx, accountID, firstSlotScope(slotScope), maxWait)
-}
-
-// DecrementAccountWaitCount decrements the wait count for an account
-// DecrementAccountWaitCount 递减账号级等待计数；传入 slotScope 时组级排队数同步递减。
-func (h *ConcurrencyHelper) DecrementAccountWaitCount(ctx context.Context, accountID int64, slotScope ...string) {
-	h.concurrencyService.DecrementAccountWaitCountForScope(ctx, accountID, firstSlotScope(slotScope))
+// AcquireAccountWaitCount increments the account wait count and returns its release
+// AcquireAccountWaitCount 递增账号级排队计数并返回释放函数：释放只递减这次真正递增过的
+// 计数器，恒非 nil 且可重复调用。传入 slotScope（共享并发组作用域）时，组级排队数同步
+// 递增并受同一 maxWait 约束。不传作用域时只动账号级计数，与特性引入前一致。
+func (h *ConcurrencyHelper) AcquireAccountWaitCount(ctx context.Context, accountID int64, maxWait int, slotScope ...string) (service.AccountWaitCountRelease, bool, error) {
+	return h.concurrencyService.AcquireAccountWaitCount(ctx, accountID, firstSlotScope(slotScope), maxWait)
 }
 
 // firstSlotScope 取可选作用域参数；未传时返回空串，服务层按独立账号处理。

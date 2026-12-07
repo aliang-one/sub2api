@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -64,19 +65,22 @@ func TestConcurrencyService_ScopedLoadBatch_NoCacheWhenTTLIsZero(t *testing.T) {
 // sharedCCWaitRecordingCache 记录服务层对账号级/组级等待计数的每一次调用。
 type sharedCCWaitRecordingCache struct {
 	stubConcurrencyCacheForTest
-	mu         sync.Mutex
-	accountInc []int64
-	accountDec []int64
-	sharedInc  []string
-	sharedDec  []string
-	sharedFull bool
+	mu            sync.Mutex
+	accountInc    []int64
+	accountDec    []int64
+	sharedInc     []string
+	sharedDec     []string
+	sharedFull    bool
+	accountIncErr error
+	sharedIncErr  error
 }
 
 func (c *sharedCCWaitRecordingCache) IncrementAccountWaitCount(_ context.Context, accountID int64, _ int) (bool, error) {
 	c.mu.Lock()
 	c.accountInc = append(c.accountInc, accountID)
+	err := c.accountIncErr
 	c.mu.Unlock()
-	return true, nil
+	return true, err
 }
 
 func (c *sharedCCWaitRecordingCache) DecrementAccountWaitCount(_ context.Context, accountID int64) error {
@@ -89,9 +93,9 @@ func (c *sharedCCWaitRecordingCache) DecrementAccountWaitCount(_ context.Context
 func (c *sharedCCWaitRecordingCache) IncrementSharedWaitCount(_ context.Context, scope string, _ int) (bool, error) {
 	c.mu.Lock()
 	c.sharedInc = append(c.sharedInc, scope)
-	full := c.sharedFull
+	full, err := c.sharedFull, c.sharedIncErr
 	c.mu.Unlock()
-	return !full, nil
+	return !full, err
 }
 
 func (c *sharedCCWaitRecordingCache) DecrementSharedWaitCount(_ context.Context, scope string) error {
@@ -108,50 +112,88 @@ func (c *sharedCCWaitRecordingCache) GetSharedWaitingCount(_ context.Context, sc
 	return 0, nil
 }
 
-// 共享组的账号排队时，账号级与组级计数一起维护；组级排队已满则回滚账号计数并拒绝，
-// 让 MaxWaiting 对整个组生效。独立账号的行为与特性引入前完全一致。
-func TestConcurrencyService_AccountWaitCountForScope(t *testing.T) {
+// 排队计数必须严格配对：释放只递减这次真正递增过的计数器。共享组的账号同时维护账号级与
+// 组级计数；任何一级失败都放行（不让计数器故障拦截请求），但释放绝不能去递减别的排队者
+// 维护的计数——否则 MaxWaiting 门限会多放行一个请求，直到队列排空才恢复。
+func TestConcurrencyService_AcquireAccountWaitCount(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("共享作用域-两级计数一起递增", func(t *testing.T) {
+	t.Run("共享作用域-两级计数一起递增，释放同时递减两级且只生效一次", func(t *testing.T) {
 		cache := &sharedCCWaitRecordingCache{}
 		svc := NewConcurrencyService(cache)
-		counted, err := svc.IncrementAccountWaitCountForScope(ctx, 5, "shared:pool-a", 10)
+		release, counted, err := svc.AcquireAccountWaitCount(ctx, 5, "shared:pool-a", 10)
 		require.NoError(t, err)
 		require.True(t, counted)
+		require.NotNil(t, release)
 		require.Equal(t, []int64{5}, cache.accountInc)
 		require.Equal(t, []string{"shared:pool-a"}, cache.sharedInc)
+
+		release()
+		require.Equal(t, []int64{5}, cache.accountDec)
+		require.Equal(t, []string{"shared:pool-a"}, cache.sharedDec)
+		release()
+		require.Equal(t, []int64{5}, cache.accountDec, "释放必须幂等")
+		require.Equal(t, []string{"shared:pool-a"}, cache.sharedDec)
 	})
 
-	t.Run("共享作用域-组级排队已满则回滚账号计数", func(t *testing.T) {
+	t.Run("共享作用域-组级排队已满则回滚账号级计数，释放为空操作", func(t *testing.T) {
 		cache := &sharedCCWaitRecordingCache{sharedFull: true}
 		svc := NewConcurrencyService(cache)
-		counted, err := svc.IncrementAccountWaitCountForScope(ctx, 5, "shared:pool-a", 10)
+		release, counted, err := svc.AcquireAccountWaitCount(ctx, 5, "shared:pool-a", 10)
 		require.NoError(t, err)
 		require.False(t, counted)
-		require.Equal(t, []int64{5}, cache.accountInc)
 		require.Equal(t, []int64{5}, cache.accountDec, "组级拒绝后必须回滚账号级计数")
+
+		release()
+		require.Equal(t, []int64{5}, cache.accountDec, "没有需要释放的计数")
+		require.Empty(t, cache.sharedDec)
+	})
+
+	t.Run("共享作用域-组级递增失败放行，释放只回滚账号级计数", func(t *testing.T) {
+		cache := &sharedCCWaitRecordingCache{sharedIncErr: errors.New("redis unavailable")}
+		svc := NewConcurrencyService(cache)
+		release, counted, err := svc.AcquireAccountWaitCount(ctx, 5, "shared:pool-a", 10)
+		require.NoError(t, err)
+		require.True(t, counted, "计数器故障不拦截请求")
+		require.Equal(t, []string{"shared:pool-a"}, cache.sharedInc)
+
+		release()
+		require.Equal(t, []int64{5}, cache.accountDec, "账号级计数已经递增，必须回滚")
+		require.Empty(t, cache.sharedDec, "组级计数没有递增，释放不能去吃别的排队者的名额")
+	})
+
+	t.Run("共享作用域-账号级递增失败放行，没有任何计数需要释放", func(t *testing.T) {
+		cache := &sharedCCWaitRecordingCache{accountIncErr: errors.New("redis unavailable")}
+		svc := NewConcurrencyService(cache)
+		release, counted, err := svc.AcquireAccountWaitCount(ctx, 5, "shared:pool-a", 10)
+		require.NoError(t, err)
+		require.True(t, counted)
+		require.Empty(t, cache.sharedInc, "账号级没有计上数时不再去动组级计数")
+
+		release()
+		require.Empty(t, cache.accountDec)
+		require.Empty(t, cache.sharedDec)
 	})
 
 	t.Run("独立作用域-只动账号级计数", func(t *testing.T) {
 		cache := &sharedCCWaitRecordingCache{}
 		svc := NewConcurrencyService(cache)
-		counted, err := svc.IncrementAccountWaitCountForScope(ctx, 5, "account:5", 10)
+		release, counted, err := svc.AcquireAccountWaitCount(ctx, 5, "account:5", 10)
 		require.NoError(t, err)
 		require.True(t, counted)
 		require.Empty(t, cache.sharedInc)
 
-		svc.DecrementAccountWaitCountForScope(ctx, 5, "account:5")
+		release()
 		require.Equal(t, []int64{5}, cache.accountDec)
 		require.Empty(t, cache.sharedDec)
 	})
 
-	t.Run("共享作用域-递减同时作用于两级", func(t *testing.T) {
-		cache := &sharedCCWaitRecordingCache{}
-		svc := NewConcurrencyService(cache)
-		svc.DecrementAccountWaitCountForScope(ctx, 5, "shared:pool-a")
-		require.Equal(t, []int64{5}, cache.accountDec)
-		require.Equal(t, []string{"shared:pool-a"}, cache.sharedDec)
+	t.Run("没有缓存时直接放行", func(t *testing.T) {
+		svc := NewConcurrencyService(nil)
+		release, counted, err := svc.AcquireAccountWaitCount(ctx, 5, "shared:pool-a", 10)
+		require.NoError(t, err)
+		require.True(t, counted)
+		release()
 	})
 
 	t.Run("等待数读取按作用域选择计数器", func(t *testing.T) {

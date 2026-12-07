@@ -2426,7 +2426,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 		return wrapReleaseOnDone(ctx, fastReleaseFunc), openAISlotAcquireOK
 	}
 
-	canWait, waitErr := h.concurrencyHelper.IncrementAccountWaitCount(ctx, account.ID, selection.WaitPlan.MaxWaiting, account.SlotScope())
+	releaseWait, canWait, waitErr := h.concurrencyHelper.AcquireAccountWaitCount(ctx, account.ID, selection.WaitPlan.MaxWaiting, account.SlotScope())
 	if waitErr != nil {
 		reqLog.Warn("openai.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(waitErr))
 	} else if !canWait {
@@ -2436,14 +2436,6 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 		)
 		writeError(http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later")
 		return nil, openAISlotAcquireFailed
-	}
-
-	accountWaitCounted := waitErr == nil && canWait
-	releaseWait := func() {
-		if accountWaitCounted {
-			h.concurrencyHelper.DecrementAccountWaitCount(ctx, account.ID, account.SlotScope())
-			accountWaitCounted = false
-		}
 	}
 	defer releaseWait()
 

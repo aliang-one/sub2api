@@ -50,27 +50,32 @@ func (c *sharedCCWaitScopeCache) DecrementSharedWaitCount(_ context.Context, sco
 }
 
 // handler 在排队前后维护等待计数；共享并发组必须把作用域带下去，
-// 组级排队数才会出现在负载率与 MaxWaiting 门限里。
-func TestConcurrencyHelper_WaitCountCarriesSlotScope(t *testing.T) {
+// 组级排队数才会出现在负载率与 MaxWaiting 门限里。释放函数只递减真正递增过的计数器，
+// 并且可以重复调用。
+func TestConcurrencyHelper_AcquireAccountWaitCountCarriesSlotScope(t *testing.T) {
 	cache := &sharedCCWaitScopeCache{}
 	helper := &ConcurrencyHelper{concurrencyService: service.NewConcurrencyService(cache)}
 	ctx := context.Background()
 
-	counted, err := helper.IncrementAccountWaitCount(ctx, 5, 10, "shared:pool-a")
+	release, counted, err := helper.AcquireAccountWaitCount(ctx, 5, 10, "shared:pool-a")
 	require.NoError(t, err)
 	require.True(t, counted)
+	require.NotNil(t, release)
 	require.Equal(t, []int64{5}, cache.accountInc)
 	require.Equal(t, []string{"shared:pool-a"}, cache.sharedInc, "共享作用域的排队必须同时计入组级计数")
 
-	helper.DecrementAccountWaitCount(ctx, 5, "shared:pool-a")
+	release()
 	require.Equal(t, []int64{5}, cache.accountDec)
+	require.Equal(t, []string{"shared:pool-a"}, cache.sharedDec)
+	release()
+	require.Equal(t, []int64{5}, cache.accountDec, "重复释放不得再次递减")
 	require.Equal(t, []string{"shared:pool-a"}, cache.sharedDec)
 
 	// 不传作用域：与特性引入前完全一致，只动账号级计数。
-	counted, err = helper.IncrementAccountWaitCount(ctx, 6, 10)
+	release, counted, err = helper.AcquireAccountWaitCount(ctx, 6, 10)
 	require.NoError(t, err)
 	require.True(t, counted)
-	helper.DecrementAccountWaitCount(ctx, 6)
+	release()
 	require.Equal(t, []int64{5, 6}, cache.accountInc)
 	require.Equal(t, []int64{5, 6}, cache.accountDec)
 	require.Equal(t, []string{"shared:pool-a"}, cache.sharedInc)

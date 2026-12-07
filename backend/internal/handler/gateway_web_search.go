@@ -295,8 +295,7 @@ func (h *GatewayHandler) acquireWebSearchAccountSlot(
 		return nil, false, nil
 	}
 	account := selected.Account
-	accountWaitCounted := false
-	canWait, waitErr := h.concurrencyHelper.IncrementAccountWaitCount(c.Request.Context(), account.ID, selected.WaitPlan.MaxWaiting, account.SlotScope())
+	releaseWait, canWait, waitErr := h.concurrencyHelper.AcquireAccountWaitCount(c.Request.Context(), account.ID, selected.WaitPlan.MaxWaiting, account.SlotScope())
 	if waitErr != nil {
 		logger.L().Warn("gateway.web_search.account_wait_counter_increment_failed",
 			zap.Int64("account_id", account.ID),
@@ -305,14 +304,6 @@ func (h *GatewayHandler) acquireWebSearchAccountSlot(
 		// Best-effort wait without counter (same as first-hop legacy path).
 	} else if !canWait {
 		return nil, false, nil
-	} else {
-		accountWaitCounted = true
-	}
-	releaseWait := func() {
-		if accountWaitCounted {
-			h.concurrencyHelper.DecrementAccountWaitCount(c.Request.Context(), account.ID, account.SlotScope())
-			accountWaitCounted = false
-		}
 	}
 	streamStarted := false
 	slotRelease, err := h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
