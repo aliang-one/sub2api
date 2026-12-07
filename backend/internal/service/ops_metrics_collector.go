@@ -388,18 +388,14 @@ func (c *OpsMetricsCollector) collectConcurrencyQueueDepth(parentCtx context.Con
 		return &zero
 	}
 
-	loadMap, err := c.concurrencyService.GetAccountsLoadBatch(ctx, accountLoads)
+	scopes, limits := scopedLoadRequests(accountLoads)
+	loadMap, err := c.concurrencyService.GetAccountsLoadBatchScoped(ctx, scopes, limits)
 	if err != nil {
 		return nil
 	}
 
-	var total int64
-	for _, info := range loadMap {
-		if info == nil || info.WaitingCount <= 0 {
-			continue
-		}
-		total += int64(info.WaitingCount)
-	}
+	// 共享组的成员读的是同一份组级排队数，只能计一次。
+	total := sumWaitingByScope(accountLoads, loadMap)
 	if total < 0 {
 		total = 0
 	}
@@ -426,12 +422,51 @@ func (c *OpsMetricsCollector) listSchedulableAccountLoads(ctx context.Context) (
 		if account.ID <= 0 {
 			continue
 		}
-		loads = append(loads, AccountWithConcurrency{
+		load := AccountWithConcurrency{
 			ID:             account.ID,
 			MaxConcurrency: account.EffectiveLoadFactor(),
-		})
+		}
+		if account.IsSharedConcurrencyEnabled() {
+			load.Scope = account.SlotScope()
+		}
+		loads = append(loads, load)
 	}
 	return loads, nil
+}
+
+// scopedLoadRequests 把轻量投影转换成作用域读取的入参；Scope 为空的条目按独立账号处理。
+func scopedLoadRequests(loads []AccountWithConcurrency) (map[int64]string, map[int64]int) {
+	scopes := make(map[int64]string, len(loads))
+	limits := make(map[int64]int, len(loads))
+	for _, load := range loads {
+		scope := load.Scope
+		if scope == "" {
+			scope = "account:" + strconv.FormatInt(load.ID, 10)
+		}
+		scopes[load.ID] = scope
+		limits[load.ID] = load.MaxConcurrency
+	}
+	return scopes, limits
+}
+
+// sumWaitingByScope 对排队数按作用域求和：共享组的成员读的是同一份组级排队数，只能计一次。
+func sumWaitingByScope(loads []AccountWithConcurrency, loadMap map[int64]*AccountLoadInfo) int64 {
+	scopes, _ := scopedLoadRequests(loads)
+	seen := make(map[string]struct{}, len(loads))
+	var total int64
+	for _, load := range loads {
+		scope := scopes[load.ID]
+		if _, dup := seen[scope]; dup {
+			continue
+		}
+		seen[scope] = struct{}{}
+		info := loadMap[load.ID]
+		if info == nil || info.WaitingCount <= 0 {
+			continue
+		}
+		total += int64(info.WaitingCount)
+	}
+	return total
 }
 
 type opsCollectedPercentiles struct {

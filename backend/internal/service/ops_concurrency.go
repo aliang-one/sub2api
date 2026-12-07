@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log"
+	"strconv"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -69,8 +70,9 @@ func (s *OpsService) getAccountsLoadMapBestEffort(ctx context.Context, accounts 
 		return map[int64]*AccountLoadInfo{}
 	}
 
-	// De-duplicate IDs (and keep the max concurrency to avoid under-reporting).
+	// De-duplicate IDs (and keep the max denominator to avoid under-reporting).
 	unique := make(map[int64]int, len(accounts))
+	scopes := make(map[int64]string, len(accounts))
 	for _, acc := range accounts {
 		if acc.ID <= 0 {
 			continue
@@ -79,26 +81,31 @@ func (s *OpsService) getAccountsLoadMapBestEffort(ctx context.Context, accounts 
 		if prev, ok := unique[acc.ID]; !ok || lf > prev {
 			unique[acc.ID] = lf
 		}
+		// 共享并发组读组键，否则这些账号在看板里恒为 0 负载。
+		scopes[acc.ID] = acc.SlotScope()
 	}
 
-	batch := make([]AccountWithConcurrency, 0, len(unique))
-	for id, maxConc := range unique {
-		batch = append(batch, AccountWithConcurrency{
-			ID:             id,
-			MaxConcurrency: maxConc,
-		})
+	ids := make([]int64, 0, len(unique))
+	for id := range unique {
+		ids = append(ids, id)
 	}
 
-	out := make(map[int64]*AccountLoadInfo, len(batch))
-	for i := 0; i < len(batch); i += opsConcurrencyBatchChunkSize {
+	out := make(map[int64]*AccountLoadInfo, len(unique))
+	for i := 0; i < len(ids); i += opsConcurrencyBatchChunkSize {
 		end := i + opsConcurrencyBatchChunkSize
-		if end > len(batch) {
-			end = len(batch)
+		if end > len(ids) {
+			end = len(ids)
 		}
-		part, err := s.concurrencyService.GetAccountsLoadBatch(ctx, batch[i:end])
+		chunkScopes := make(map[int64]string, end-i)
+		chunkLimits := make(map[int64]int, end-i)
+		for _, id := range ids[i:end] {
+			chunkScopes[id] = scopes[id]
+			chunkLimits[id] = unique[id]
+		}
+		part, err := s.concurrencyService.GetAccountsLoadBatchScoped(ctx, chunkScopes, chunkLimits)
 		if err != nil {
 			// Best-effort: return zeros rather than failing the ops UI.
-			log.Printf("[Ops] GetAccountsLoadBatch failed: %v", err)
+			log.Printf("[Ops] GetAccountsLoadBatchScoped failed: %v", err)
 			continue
 		}
 		for k, v := range part {
@@ -131,14 +138,48 @@ func (s *OpsService) GetConcurrencyStats(
 	collectedAt := time.Now()
 	loadMap := s.getAccountsLoadMapBestEffort(ctx, accounts)
 
+	platform, group, account := aggregateConcurrencyLoads(accounts, loadMap, groupIDFilter)
+
+	return platform, group, account, &collectedAt, nil
+}
+
+// scopeLedger 记录某个聚合（平台或分组）里已经计过数的槽位作用域。
+type scopeLedger map[string]map[string]struct{}
+
+func groupScopeKey(groupID int64) string { return strconv.FormatInt(groupID, 10) }
+
+func firstTime(ledger scopeLedger, key, scope string) bool {
+	if ledger[key] == nil {
+		ledger[key] = make(map[string]struct{})
+	}
+	if _, dup := ledger[key][scope]; dup {
+		return false
+	}
+	ledger[key][scope] = struct{}{}
+	return true
+}
+
+// aggregateConcurrencyLoads 把账号负载聚合成平台 / 分组 / 账号三个视图。
+// 共享并发组的成员读的是同一份组级占用：聚合时按槽位作用域去重，一个组在同一个平台或
+// 分组里只计一次，容量取组上限；独立账号各自计一次。账号视图保留组级数字，容量同样显示组上限。
+func aggregateConcurrencyLoads(
+	accounts []Account,
+	loadMap map[int64]*AccountLoadInfo,
+	groupIDFilter *int64,
+) (map[string]*PlatformConcurrencyInfo, map[int64]*GroupConcurrencyInfo, map[int64]*AccountConcurrencyInfo) {
 	platform := make(map[string]*PlatformConcurrencyInfo)
 	group := make(map[int64]*GroupConcurrencyInfo)
 	account := make(map[int64]*AccountConcurrencyInfo)
+	platformScopes := scopeLedger{}
+	groupScopes := scopeLedger{}
 
 	for _, acc := range accounts {
 		if acc.ID <= 0 {
 			continue
 		}
+		// 共享并发组的成员读的是同一份组级占用：按作用域去重，一个组在每个聚合里只计一次。
+		scope := acc.SlotScope()
+		capacity := int64(acc.SlotMaxConcurrency())
 
 		var matchedGroup *Group
 		if groupIDFilter != nil && *groupIDFilter > 0 {
@@ -184,7 +225,7 @@ func (s *OpsService) GetConcurrencyStats(
 				GroupID:        displayGroupID,
 				GroupName:      displayGroupName,
 				CurrentInUse:   currentInUse,
-				MaxCapacity:    int64(acc.Concurrency),
+				MaxCapacity:    capacity,
 				WaitingInQueue: waiting,
 			}
 			if info.MaxCapacity > 0 {
@@ -201,9 +242,11 @@ func (s *OpsService) GetConcurrencyStats(
 				}
 			}
 			p := platform[acc.Platform]
-			p.MaxCapacity += int64(acc.Concurrency)
-			p.CurrentInUse += currentInUse
-			p.WaitingInQueue += waiting
+			if firstTime(platformScopes, acc.Platform, scope) {
+				p.MaxCapacity += capacity
+				p.CurrentInUse += currentInUse
+				p.WaitingInQueue += waiting
+			}
 		}
 
 		// Group aggregation (one account may contribute to multiple groups).
@@ -224,9 +267,11 @@ func (s *OpsService) GetConcurrencyStats(
 				// Groups are expected to be platform-scoped. If mismatch is observed, avoid misleading labels.
 				g.Platform = ""
 			}
-			g.MaxCapacity += int64(acc.Concurrency)
-			g.CurrentInUse += currentInUse
-			g.WaitingInQueue += waiting
+			if firstTime(groupScopes, groupScopeKey(grp.ID), scope) {
+				g.MaxCapacity += capacity
+				g.CurrentInUse += currentInUse
+				g.WaitingInQueue += waiting
+			}
 		} else {
 			for _, grp := range acc.Groups {
 				if grp == nil || grp.ID <= 0 {
@@ -247,9 +292,11 @@ func (s *OpsService) GetConcurrencyStats(
 					// Groups are expected to be platform-scoped. If mismatch is observed, avoid misleading labels.
 					g.Platform = ""
 				}
-				g.MaxCapacity += int64(acc.Concurrency)
-				g.CurrentInUse += currentInUse
-				g.WaitingInQueue += waiting
+				if firstTime(groupScopes, groupScopeKey(grp.ID), scope) {
+					g.MaxCapacity += capacity
+					g.CurrentInUse += currentInUse
+					g.WaitingInQueue += waiting
+				}
 			}
 		}
 	}
@@ -265,7 +312,18 @@ func (s *OpsService) GetConcurrencyStats(
 		}
 	}
 
-	return platform, group, account, &collectedAt, nil
+	for _, info := range platform {
+		if info.MaxCapacity > 0 {
+			info.LoadPercentage = float64(info.CurrentInUse) / float64(info.MaxCapacity) * 100
+		}
+	}
+	for _, info := range group {
+		if info.MaxCapacity > 0 {
+			info.LoadPercentage = float64(info.CurrentInUse) / float64(info.MaxCapacity) * 100
+		}
+	}
+
+	return platform, group, account
 }
 
 // listAllActiveUsersForOps returns all active users with their concurrency settings.

@@ -333,6 +333,9 @@ type AcquireResult struct {
 type AccountWithConcurrency struct {
 	ID             int64
 	MaxConcurrency int
+	// Scope 是可选的槽位作用域（"shared:{group}" / "account:{id}"）。负载读取按作用域进行时
+	// 由轻量投影直接给出；为空表示按独立账号处理。
+	Scope string
 }
 
 type UserWithConcurrency struct {
