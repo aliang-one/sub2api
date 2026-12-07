@@ -282,6 +282,14 @@ func (a *Account) SlotMaxConcurrency() int {
 	return a.Concurrency
 }
 
+// TransportConcurrency 返回为账号构建上游连接池（http.Transport 的连接上限）时使用的并发数。
+// 共享并发模式下请求持有的是组槽位，单个账号的在途请求最高可达到组上限，连接池必须以同一
+// 数值为界；否则组的实际在途请求会被卡在 min(组上限, Σ账号并发)，而阻塞在连接池里的请求
+// 还会一直占着组槽位。独立账号与特性引入前完全一致，仍取自身并发。
+func (a *Account) TransportConcurrency() int {
+	return a.SlotMaxConcurrency()
+}
+
 func (a *Account) IsSchedulable() bool {
 	if !a.IsActive() || !a.Schedulable {
 		return false
