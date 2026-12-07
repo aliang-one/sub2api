@@ -317,5 +317,11 @@ describe('CreateAccountModal shared concurrency', () => {
     })
     expect(importCall).toContain('withSharedConcurrencyPayload(')
     expect(patCall).toContain('withSharedConcurrencyPayload(')
+
+    // Grok SSO 导入走的是另一个端点 adminAPI.grok.createFromSSO，同样不经过统一出口。
+    expect(source.match(/adminAPI\.grok\.createFromSSO\(/g) ?? []).toHaveLength(1)
+    const ssoIndex = source.indexOf('adminAPI.grok.createFromSSO(')
+    expect(ssoIndex).toBeGreaterThan(-1)
+    expect(source.slice(ssoIndex, ssoIndex + 600)).toContain('withSharedConcurrencyPayload(')
   })
 })

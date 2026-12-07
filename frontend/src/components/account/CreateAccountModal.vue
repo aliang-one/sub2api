@@ -6577,7 +6577,9 @@ const handleGrokImportSSO = async (ssoInput: string) => {
   }
 
   try {
-    const result = await adminAPI.grok.createFromSSO({
+    // Grok SSO 导入不经过 adminAPI.accounts.create 这个统一出口，
+    // 必须单独带上勾选的共享并发，否则会被静默丢弃。
+    const ssoPayload = {
       sso_tokens: ssoTokens,
       name: form.name || undefined,
       notes: form.notes || undefined,
@@ -6590,7 +6592,8 @@ const handleGrokImportSSO = async (ssoInput: string) => {
       rate_multiplier: form.rate_multiplier,
       expires_at: form.expires_at,
       auto_pause_on_expired: autoPauseOnExpired.value
-    })
+    }
+    const result = await adminAPI.grok.createFromSSO(withSharedConcurrencyPayload(ssoPayload, sharedConcurrencyInput()))
 
     const successCount = result.created?.length || 0
     const failedCount = result.failed?.length || 0

@@ -24,6 +24,12 @@ describe('parseSharedConcurrencyLimit', () => {
       expect(parseSharedConcurrencyLimit(raw)).toBeNull()
     }
   })
+
+  it('caps the limit at the backend maximum (10000)', () => {
+    expect(parseSharedConcurrencyLimit(10000)).toBe(10000)
+    expect(parseSharedConcurrencyLimit(10001)).toBeNull()
+    expect(parseSharedConcurrencyLimit('99999')).toBeNull()
+  })
 })
 
 describe('SHARED_CONCURRENCY_GROUP_PATTERN', () => {
@@ -82,6 +88,11 @@ describe('validateSharedConcurrencyInput', () => {
     expect(validateSharedConcurrencyInput(enabled('pool-a', 0))).toBe('limitInvalid')
     expect(validateSharedConcurrencyInput(enabled('pool-a', 1.5))).toBe('limitInvalid')
     expect(validateSharedConcurrencyInput(enabled('pool-a', 'abc'))).toBe('limitInvalid')
+  })
+
+  it('rejects limits above the backend maximum before sending them', () => {
+    expect(validateSharedConcurrencyInput(enabled('pool-a', 10000))).toBeNull()
+    expect(validateSharedConcurrencyInput(enabled('pool-a', 10001))).toBe('limitInvalid')
   })
 })
 
