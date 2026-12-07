@@ -7,10 +7,14 @@ import {
   readSharedConcurrencyInput,
   validateSharedConcurrencyInput,
   withSharedConcurrencyExtra,
-  withSharedConcurrencyPayload
+  withSharedConcurrencyPayload,
+  type SharedConcurrencyInput
 } from '../sharedConcurrency'
 
-const enabled = (group: string, limit: unknown) => ({ enabled: true, group, limit })
+const enabled = (
+  group: string,
+  limit: SharedConcurrencyInput['limit']
+) => ({ enabled: true, group, limit })
 
 describe('parseSharedConcurrencyLimit', () => {
   it('accepts positive integers stored as numbers or numeric strings', () => {
