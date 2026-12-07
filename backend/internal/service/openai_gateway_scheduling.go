@@ -1322,7 +1322,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	accountLimits := make(map[int64]int, len(candidates))
 	for _, acc := range candidates {
 		accountScopes[acc.ID] = acc.SlotScope()
-		accountLimits[acc.ID] = acc.SlotMaxConcurrency()
+		accountLimits[acc.ID] = acc.EffectiveLoadFactor()
 	}
 
 	tryAcquireFromLoadMap := func(loadMap map[int64]*AccountLoadInfo) (*AccountSelectionResult, bool, error) {

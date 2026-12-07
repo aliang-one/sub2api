@@ -1478,7 +1478,7 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 		}
 		filtered = append(filtered, account)
 		loadScopes[account.ID] = account.SlotScope()
-		loadLimits[account.ID] = account.SlotMaxConcurrency()
+		loadLimits[account.ID] = account.EffectiveLoadFactor()
 	}
 	if len(filtered) == 0 {
 		return nil, 0, 0, 0, noAvailableOpenAISelectionError(req.RequestedModel, false, filterStats.summary(""))
@@ -1602,7 +1602,7 @@ func (s *defaultOpenAIAccountScheduler) trySelectByLoadBalancePool(
 		freshLimits := make(map[int64]int, len(filtered))
 		for _, account := range filtered {
 			freshScopes[account.ID] = account.SlotScope()
-			freshLimits[account.ID] = account.SlotMaxConcurrency()
+			freshLimits[account.ID] = account.EffectiveLoadFactor()
 		}
 		if freshLoadMap, loadErr := s.service.concurrencyService.getAccountsLoadBatchFreshScoped(ctx, freshScopes, freshLimits); loadErr == nil {
 			freshPlan := s.buildOpenAIAccountLoadPlan(ctx, req, filtered, freshLoadMap)

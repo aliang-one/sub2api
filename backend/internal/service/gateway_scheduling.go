@@ -441,7 +441,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			routingLimits := make(map[int64]int, len(routingCandidates))
 			for _, acc := range routingCandidates {
 				routingScopes[acc.ID] = acc.SlotScope()
-				routingLimits[acc.ID] = acc.SlotMaxConcurrency()
+				routingLimits[acc.ID] = acc.EffectiveLoadFactor()
 			}
 			routingLoadMap, _ := s.concurrencyService.GetAccountsLoadBatchScoped(ctx, routingScopes, routingLimits)
 
@@ -713,7 +713,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	accountLimits := make(map[int64]int, len(candidates))
 	for _, acc := range candidates {
 		accountScopes[acc.ID] = acc.SlotScope()
-		accountLimits[acc.ID] = acc.SlotMaxConcurrency()
+		accountLimits[acc.ID] = acc.EffectiveLoadFactor()
 	}
 
 	loadMap, err := s.concurrencyService.GetAccountsLoadBatchScoped(ctx, accountScopes, accountLimits)

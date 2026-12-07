@@ -178,9 +178,16 @@ func (a *Account) BillingRateMultiplier() float64 {
 	return *a.RateMultiplier
 }
 
+// EffectiveLoadFactor 返回负载率（LoadRate）的计算分母，只影响调度排序：
+// 共享并发账号以组上限为分母（组内账号共享同一份占用，自身 load_factor / 并发不参与）；
+// 独立账号保持特性引入前的语义——load_factor 优先，其次并发，最小为 1（无上限账号若以 0
+// 为分母会让负载率恒为 0，变成调度黑洞）。槽位上限请用 SlotMaxConcurrency，两者用途不同。
 func (a *Account) EffectiveLoadFactor() int {
 	if a == nil {
 		return 1
+	}
+	if a.IsSharedConcurrencyEnabled() {
+		return a.SharedConcurrencyLimit()
 	}
 	if a.LoadFactor != nil && *a.LoadFactor > 0 {
 		return *a.LoadFactor
