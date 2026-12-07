@@ -31,8 +31,15 @@ func newSharedCCAccount(t *testing.T, ctx context.Context, repo *accountReposito
 	require.NoError(t, repo.Create(ctx, account))
 	require.Positive(t, account.ID)
 	t.Cleanup(func() {
-		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM scheduler_outbox WHERE account_id = $1", account.ID)
-		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM accounts WHERE id = $1", account.ID)
+		cleanupCtx := context.Background()
+		// BulkUpdate 写入的批量事件不带 account_id，账号 id 在 payload 里；
+		// 其它集成测试会统计整表的 account_bulk_changed 行，这里必须一并清掉。
+		_, _ = integrationDB.ExecContext(cleanupCtx, `
+			DELETE FROM scheduler_outbox
+			WHERE event_type = $2 AND payload->'account_ids' @> to_jsonb(ARRAY[$1]::bigint[])`,
+			account.ID, service.SchedulerOutboxEventAccountBulkChanged)
+		_, _ = integrationDB.ExecContext(cleanupCtx, "DELETE FROM scheduler_outbox WHERE account_id = $1", account.ID)
+		_, _ = integrationDB.ExecContext(cleanupCtx, "DELETE FROM accounts WHERE id = $1", account.ID)
 	})
 	return account
 }
