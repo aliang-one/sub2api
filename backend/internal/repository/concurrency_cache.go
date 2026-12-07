@@ -662,20 +662,41 @@ func (c *concurrencyCache) readActiveLoadForKey(ctx context.Context, id int64, s
 	}, nil
 }
 
+// indexKeyCandidate 是活跃索引里一个待核实的 member 及其槽位键、等待键。
+type indexKeyCandidate struct {
+	activeIndexLoad
+	slotKey string
+	waitKey string
+}
+
 // readIndexLoads 批量读取索引候选的真实负载（账号/用户通用）。
-// 分块 Pipeline 可以减少 Redis 往返，同时避免一次 Pipeline 塞入过多命令。
 func (c *concurrencyCache) readIndexLoads(ctx context.Context, spec slotIndexSpec, members []string, now int64) ([]activeIndexLoad, []string, error) {
-	loads := make([]activeIndexLoad, 0, len(members))
 	staleMembers := make([]string, 0)
-	candidates := make([]activeIndexLoad, 0, len(members))
+	candidates := make([]indexKeyCandidate, 0, len(members))
 	for _, member := range members {
 		id, err := strconv.ParseInt(member, 10, 64)
 		if err != nil || id <= 0 {
 			staleMembers = append(staleMembers, member)
 			continue
 		}
-		candidates = append(candidates, activeIndexLoad{id: id, member: member})
+		candidates = append(candidates, indexKeyCandidate{
+			activeIndexLoad: activeIndexLoad{id: id, member: member},
+			slotKey:         spec.slotKey(id),
+			waitKey:         spec.waitKey(id),
+		})
 	}
+	loads, err := c.readIndexLoadsByKeys(ctx, candidates, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	return loads, staleMembers, nil
+}
+
+// readIndexLoadsByKeys 分块 Pipeline 读取候选的真实负载，账号/用户/共享组的索引清理共用：
+// 减少 Redis 往返，同时避免一次 Pipeline 塞入过多命令。逐个 member 一次往返的话，
+// member 多的时候清理任务会在时间预算内处理不完同一批最老的候选。
+func (c *concurrencyCache) readIndexLoadsByKeys(ctx context.Context, candidates []indexKeyCandidate, now int64) ([]activeIndexLoad, error) {
+	loads := make([]activeIndexLoad, 0, len(candidates))
 
 	cutoffTime := now - int64(c.slotTTLSeconds)
 	for start := 0; start < len(candidates); start += activeIndexPipelineChunkSize {
@@ -693,17 +714,15 @@ func (c *concurrencyCache) readIndexLoads(ctx context.Context, spec slotIndexSpe
 		}
 		cmds := make([]loadCmd, 0, len(chunk))
 		for _, candidate := range chunk {
-			slotKey := spec.slotKey(candidate.id)
-			waitKey := spec.waitKey(candidate.id)
-			pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
+			pipe.ZRemRangeByScore(ctx, candidate.slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
 			cmds = append(cmds, loadCmd{
-				activeIndexLoad: candidate,
-				zcardCmd:        pipe.ZCard(ctx, slotKey),
-				getCmd:          pipe.Get(ctx, waitKey),
+				activeIndexLoad: candidate.activeIndexLoad,
+				zcardCmd:        pipe.ZCard(ctx, candidate.slotKey),
+				getCmd:          pipe.Get(ctx, candidate.waitKey),
 			})
 		}
 		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-			return nil, nil, fmt.Errorf("pipeline exec: %w", err)
+			return nil, fmt.Errorf("pipeline exec: %w", err)
 		}
 		for _, cmd := range cmds {
 			waitCount := 0
@@ -719,7 +738,7 @@ func (c *concurrencyCache) readIndexLoads(ctx context.Context, spec slotIndexSpe
 		}
 	}
 
-	return loads, staleMembers, nil
+	return loads, nil
 }
 
 // removeActiveIndexMembers 清理无效 member；这是辅助索引的维护动作，调用方无需因为失败中断主流程。
@@ -1483,21 +1502,31 @@ func (c *concurrencyCache) reconcileExpiredSharedIndexCandidates(ctx context.Con
 		return fmt.Errorf("read expired index %s: %w", sharedActiveIndexKey, err)
 	}
 
-	refreshed := make([]redis.Z, 0, len(members))
-	staleMembers := make([]string, 0)
+	// member 是组名而不是数字 ID，键由组名直接拼出；读取与账号/用户索引共用分块 Pipeline。
+	candidates := make([]indexKeyCandidate, 0, len(members))
 	for _, group := range members {
-		load, err := c.readActiveLoadForKey(ctx, 0, sharedSlotKey(group), sharedWaitKey(group), now)
-		if err != nil {
-			return err
-		}
+		candidates = append(candidates, indexKeyCandidate{
+			activeIndexLoad: activeIndexLoad{member: group},
+			slotKey:         sharedSlotKey(group),
+			waitKey:         sharedWaitKey(group),
+		})
+	}
+	loads, err := c.readIndexLoadsByKeys(ctx, candidates, now)
+	if err != nil {
+		return err
+	}
+
+	refreshed := make([]redis.Z, 0, len(loads))
+	staleMembers := make([]string, 0)
+	for _, load := range loads {
 		// 真实槽位和等待数都为空，说明这个索引 member 已经完成使命。
 		if load.slotCount == 0 && load.waitCount <= 0 {
-			staleMembers = append(staleMembers, group)
+			staleMembers = append(staleMembers, load.member)
 			continue
 		}
 		refreshed = append(refreshed, redis.Z{
 			Score:  float64(now + int64(c.activeIndexTTL(load.slotCount, load.waitCount))),
-			Member: group,
+			Member: load.member,
 		})
 	}
 	if len(refreshed) > 0 {
