@@ -48,6 +48,16 @@ func (m *concurrencyCacheMock) GetScopedConcurrencyBatch(_ context.Context, _ ma
 	return map[int64]int{}, nil
 }
 
+func (m *concurrencyCacheMock) IncrementSharedWaitCount(_ context.Context, _ string, _ int) (bool, error) {
+	return true, nil
+}
+func (m *concurrencyCacheMock) DecrementSharedWaitCount(_ context.Context, _ string) error {
+	return nil
+}
+func (m *concurrencyCacheMock) GetSharedWaitingCount(_ context.Context, _ string) (int, error) {
+	return 0, nil
+}
+
 func (m *concurrencyCacheMock) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
 	return 0, nil
 }

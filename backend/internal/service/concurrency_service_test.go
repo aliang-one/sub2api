@@ -142,6 +142,16 @@ func (c *stubConcurrencyCacheForTest) GetScopedConcurrencyBatch(_ context.Contex
 	}
 	return out, nil
 }
+
+func (c *stubConcurrencyCacheForTest) IncrementSharedWaitCount(_ context.Context, _ string, _ int) (bool, error) {
+	return true, nil
+}
+func (c *stubConcurrencyCacheForTest) DecrementSharedWaitCount(_ context.Context, _ string) error {
+	return nil
+}
+func (c *stubConcurrencyCacheForTest) GetSharedWaitingCount(_ context.Context, _ string) (int, error) {
+	return 0, nil
+}
 func (c *stubConcurrencyCacheForTest) GetAccountConcurrency(_ context.Context, _ int64) (int, error) {
 	return c.concurrency, c.concurrencyErr
 }

@@ -70,6 +70,16 @@ func (s *helperConcurrencyCacheStub) GetScopedConcurrencyBatch(_ context.Context
 	return map[int64]int{}, nil
 }
 
+func (s *helperConcurrencyCacheStub) IncrementSharedWaitCount(_ context.Context, _ string, _ int) (bool, error) {
+	return true, nil
+}
+func (s *helperConcurrencyCacheStub) DecrementSharedWaitCount(_ context.Context, _ string) error {
+	return nil
+}
+func (s *helperConcurrencyCacheStub) GetSharedWaitingCount(_ context.Context, _ string) (int, error) {
+	return 0, nil
+}
+
 func (s *helperConcurrencyCacheStub) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
 	return 0, nil
 }

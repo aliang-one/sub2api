@@ -100,6 +100,16 @@ func (c *upstreamCostTrackingConcurrencyCache) GetScopedConcurrencyBatch(_ conte
 	return out, nil
 }
 
+func (c *upstreamCostTrackingConcurrencyCache) IncrementSharedWaitCount(_ context.Context, _ string, _ int) (bool, error) {
+	return false, nil
+}
+func (c *upstreamCostTrackingConcurrencyCache) DecrementSharedWaitCount(_ context.Context, _ string) error {
+	return nil
+}
+func (c *upstreamCostTrackingConcurrencyCache) GetSharedWaitingCount(_ context.Context, _ string) (int, error) {
+	return 0, nil
+}
+
 func (c *upstreamCostTrackingConcurrencyCache) limits(accountID int64) []int {
 	return append([]int(nil), c.acquireLimits[accountID]...)
 }

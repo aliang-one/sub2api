@@ -47,6 +47,16 @@ func (c StubConcurrencyCache) GetScopedConcurrencyBatch(_ context.Context, scope
 	}
 	return result, nil
 }
+
+func (c StubConcurrencyCache) IncrementSharedWaitCount(_ context.Context, _ string, _ int) (bool, error) {
+	return true, nil
+}
+func (c StubConcurrencyCache) DecrementSharedWaitCount(_ context.Context, _ string) error {
+	return nil
+}
+func (c StubConcurrencyCache) GetSharedWaitingCount(_ context.Context, _ string) (int, error) {
+	return 0, nil
+}
 func (c StubConcurrencyCache) GetAccountConcurrency(_ context.Context, _ int64) (int, error) {
 	return 0, nil
 }

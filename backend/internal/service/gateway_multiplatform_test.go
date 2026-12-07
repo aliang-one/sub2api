@@ -2168,6 +2168,16 @@ func (m *mockConcurrencyCache) GetScopedConcurrencyBatch(_ context.Context, scop
 	return result, nil
 }
 
+func (m *mockConcurrencyCache) IncrementSharedWaitCount(_ context.Context, _ string, _ int) (bool, error) {
+	return true, nil
+}
+func (m *mockConcurrencyCache) DecrementSharedWaitCount(_ context.Context, _ string) error {
+	return nil
+}
+func (m *mockConcurrencyCache) GetSharedWaitingCount(_ context.Context, _ string) (int, error) {
+	return 0, nil
+}
+
 func (m *mockConcurrencyCache) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
 	return 0, nil
 }

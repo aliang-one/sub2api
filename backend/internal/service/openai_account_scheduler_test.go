@@ -170,6 +170,16 @@ func (c schedulerTestConcurrencyCache) GetScopedConcurrencyBatch(_ context.Conte
 	return result, nil
 }
 
+func (c schedulerTestConcurrencyCache) IncrementSharedWaitCount(_ context.Context, _ string, _ int) (bool, error) {
+	return true, nil
+}
+func (c schedulerTestConcurrencyCache) DecrementSharedWaitCount(_ context.Context, _ string) error {
+	return nil
+}
+func (c schedulerTestConcurrencyCache) GetSharedWaitingCount(_ context.Context, _ string) (int, error) {
+	return 0, nil
+}
+
 func (c schedulerTestConcurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
 	if c.loadBatchErr != nil {
 		return nil, c.loadBatchErr

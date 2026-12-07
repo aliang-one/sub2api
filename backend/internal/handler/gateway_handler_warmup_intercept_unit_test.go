@@ -137,6 +137,16 @@ func (f *fakeConcurrencyCache) GetScopedConcurrencyBatch(_ context.Context, scop
 	}
 	return result, nil
 }
+
+func (f *fakeConcurrencyCache) IncrementSharedWaitCount(_ context.Context, _ string, _ int) (bool, error) {
+	return true, nil
+}
+func (f *fakeConcurrencyCache) DecrementSharedWaitCount(_ context.Context, _ string) error {
+	return nil
+}
+func (f *fakeConcurrencyCache) GetSharedWaitingCount(_ context.Context, _ string) (int, error) {
+	return 0, nil
+}
 func (f *fakeConcurrencyCache) GetAccountConcurrency(context.Context, int64) (int, error) {
 	return 0, nil
 }

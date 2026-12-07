@@ -31,6 +31,8 @@ const (
 	userSlotKeyPrefix = "concurrency:user:"
 	// 格式: concurrency:shared:{group}（共享并发组，多账号共用同一槽位键）
 	sharedSlotKeyPrefix = "concurrency:shared:"
+	// 格式: concurrency:live:shared:{group}（共享并发组的 Live 租约，与槽位键一起计入组上限）
+	liveSharedSlotKeyPrefix = "concurrency:live:shared:"
 	// 格式: concurrency:api_key:{apiKeyID}
 	apiKeySlotKeyPrefix      = "concurrency:api_key:"
 	liveAccountSlotKeyPrefix = "concurrency:live:account:"
@@ -45,6 +47,8 @@ const (
 	waitQueueKeyPrefix = "concurrency:wait:"
 	// 账号级等待队列计数器格式: wait:account:{accountID}
 	accountWaitKeyPrefix = "wait:account:"
+	// 共享并发组的等待队列计数器格式: wait:shared:{group}
+	sharedWaitKeyPrefix = "wait:shared:"
 
 	// 默认槽位过期时间（分钟），可通过配置覆盖
 	defaultSlotTTLMinutes = 15
@@ -53,9 +57,9 @@ const (
 	// member 是账号/用户 ID，score 是“预计仍需关注到”的 Redis Unix 秒时间戳。
 	accountActiveIndexKey = "concurrency:account:active_index" // ZSET member=accountID, score=expireAtUnixSeconds
 	userActiveIndexKey    = "concurrency:user:active_index"    // ZSET member=userID, score=expireAtUnixSeconds
-	// 共享并发组的活跃索引：member 固定为 0（共享组无 int64 ID），
-	// score 表示"仍有活跃共享槽位"的过期时间；后台清理据此决定是否扫描共享键。
-	sharedActiveIndexKey = "concurrency:shared:active_index"
+	// 共享并发组的活跃索引：member 是组名（共享组没有 int64 ID），score 含义同上。
+	// 键名刻意不落在 concurrency:shared:{group} 的命名空间里，避免与某个组的槽位键重名。
+	sharedActiveIndexKey = "concurrency:shared_slot_index"
 
 	// 后台清理只按批处理索引候选，避免单次任务占用 Redis 太久。
 	activeIndexCleanupBatchSize  = 1000
@@ -420,6 +424,63 @@ func accountWaitKey(accountID int64) string {
 	return fmt.Sprintf("%s%d", accountWaitKeyPrefix, accountID)
 }
 
+func sharedSlotKey(group string) string {
+	return sharedSlotKeyPrefix + group
+}
+
+func liveSharedSlotKey(group string) string {
+	return liveSharedSlotKeyPrefix + group
+}
+
+func sharedWaitKey(group string) string {
+	return sharedWaitKeyPrefix + group
+}
+
+// accountIDFromScope 解析独立账号的作用域 "account:{id}"。
+func accountIDFromScope(scope string) (int64, bool) {
+	rest, ok := strings.CutPrefix(scope, "account:")
+	if !ok {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+// sharedGroupFromScope 解析共享并发组的作用域 "shared:{group}"。
+func sharedGroupFromScope(scope string) (string, bool) {
+	group, ok := strings.CutPrefix(scope, "shared:")
+	if !ok || group == "" {
+		return "", false
+	}
+	return group, true
+}
+
+// scopedLiveKey 返回作用域对应的 Live 租约键。acquireScript 以 KEYS[2] 读取该键并计入上限，
+// 必须始终传入：缺省时脚本会因 nil 参数直接失败。
+func scopedLiveKey(scope string) string {
+	if id, ok := accountIDFromScope(scope); ok {
+		return liveAccountSlotKey(id)
+	}
+	if group, ok := sharedGroupFromScope(scope); ok {
+		return liveSharedSlotKey(group)
+	}
+	return ""
+}
+
+// scopedWaitKey 返回作用域对应的等待队列计数键。
+func scopedWaitKey(scope string) string {
+	if id, ok := accountIDFromScope(scope); ok {
+		return accountWaitKey(id)
+	}
+	if group, ok := sharedGroupFromScope(scope); ok {
+		return sharedWaitKey(group)
+	}
+	return ""
+}
+
 // redisUnixSeconds 统一使用 Redis 服务器时间，避免多实例本地时钟漂移导致索引提前/延后过期。
 func (c *concurrencyCache) redisUnixSeconds(ctx context.Context) (int64, error) {
 	now, err := c.rdb.Time(ctx).Result()
@@ -496,6 +557,56 @@ func (c *concurrencyCache) refreshActiveIndex(ctx context.Context, indexKey stri
 		return
 	}
 	c.touchActiveIndexAt(ctx, indexKey, id, now+int64(ttlSeconds))
+}
+
+// touchSharedActiveIndexAt 把共享组写入活跃索引（member = 组名）。
+func (c *concurrencyCache) touchSharedActiveIndexAt(ctx context.Context, group string, expireAt int64) {
+	if c == nil || c.rdb == nil || group == "" || expireAt <= 0 {
+		return
+	}
+	if err := c.rdb.ZAdd(ctx, sharedActiveIndexKey, redis.Z{
+		Score:  float64(expireAt),
+		Member: group,
+	}).Err(); err != nil {
+		logger.LegacyPrintf("repository.concurrency", "Warning: touch active index %s for shared group %s failed: %v", sharedActiveIndexKey, group, err)
+	}
+}
+
+// refreshSharedActiveIndex 用共享组的真实负载刷新索引；槽位与等待数都为空时移除 member。
+func (c *concurrencyCache) refreshSharedActiveIndex(ctx context.Context, group string) {
+	if c == nil || c.rdb == nil || group == "" {
+		return
+	}
+	now, err := c.redisUnixSeconds(ctx)
+	if err != nil {
+		logger.LegacyPrintf("repository.concurrency", "Warning: refresh active index %s for shared group %s failed: %v", sharedActiveIndexKey, group, err)
+		return
+	}
+	load, err := c.readActiveLoadForKey(ctx, 0, sharedSlotKey(group), sharedWaitKey(group), now)
+	if err != nil {
+		logger.LegacyPrintf("repository.concurrency", "Warning: refresh active index %s for shared group %s failed: %v", sharedActiveIndexKey, group, err)
+		return
+	}
+	if load.slotCount == 0 && load.waitCount <= 0 {
+		if err := c.rdb.ZRem(ctx, sharedActiveIndexKey, group).Err(); err != nil {
+			logger.LegacyPrintf("repository.concurrency", "Warning: remove active index member %s from %s failed: %v", group, sharedActiveIndexKey, err)
+		}
+		return
+	}
+	if ttlSeconds := c.activeIndexTTL(load.slotCount, load.waitCount); ttlSeconds > 0 {
+		c.touchSharedActiveIndexAt(ctx, group, now+int64(ttlSeconds))
+	}
+}
+
+// touchScopedActiveIndex 在抢槽/排队成功后标记作用域对应的活跃索引。
+func (c *concurrencyCache) touchScopedActiveIndex(ctx context.Context, scope string, expireAt int64) {
+	if accountID, ok := accountIDFromScope(scope); ok {
+		c.touchActiveIndexAt(ctx, accountActiveIndexKey, accountID, expireAt)
+		return
+	}
+	if group, ok := sharedGroupFromScope(scope); ok {
+		c.touchSharedActiveIndexAt(ctx, group, expireAt)
+	}
 }
 
 type activeIndexLoad struct {
@@ -661,48 +772,59 @@ func (c *concurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int
 // scopedSlotKey 由 scope 生成槽位键。
 // scope = "account:{id}" → concurrency:account:{id}
 // scope = "shared:{group}" → concurrency:shared:{group}
-// 返回空字符串表示 scope 非法（调用方应退回 per-account 键或拒绝）。
+// 返回空字符串表示 scope 非法（调用方应拒绝）。
 func scopedSlotKey(scope string) string {
-	if rest, ok := strings.CutPrefix(scope, "account:"); ok {
-		return accountSlotKeyPrefix + rest
+	if id, ok := accountIDFromScope(scope); ok {
+		return accountSlotKey(id)
 	}
-	if rest, ok := strings.CutPrefix(scope, "shared:"); ok {
-		return sharedSlotKeyPrefix + rest
+	if group, ok := sharedGroupFromScope(scope); ok {
+		return sharedSlotKey(group)
 	}
 	return ""
 }
 
 // AcquireAccountSlotScoped 在作用域键上抢并发槽位。
-// 共享并发场景：同一 shared:{group} 的所有账号共用一个键，总和不超过 maxConcurrency。
-// 时间戳与活跃索引逻辑同 AcquireAccountSlot；共享组没有 per-ID 等待键，等待计数留在
-// 各账号自己的 wait:account:{id} 上（排队仍是账号级行为，只是抢槽换成共享键）。
+// scope = "account:{id}"：与 AcquireAccountSlot 等价（Live 租约计入上限，并维护账号活跃索引）。
+// scope = "shared:{group}"：同组账号共用 concurrency:shared:{group}，组内槽位与组级 Live 租约
+// 之和不超过 maxConcurrency。等待计数仍在各账号的 wait:account:{id} 上，另在 wait:shared:{group}
+// 维护组级排队数，供共享作用域的负载率与排队门限使用。
 func (c *concurrencyCache) AcquireAccountSlotScoped(ctx context.Context, scope string, maxConcurrency int, requestID string) (bool, error) {
 	key := scopedSlotKey(scope)
 	if key == "" {
 		return false, fmt.Errorf("invalid slot scope: %q", scope)
 	}
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key}, maxConcurrency, c.slotTTLSeconds, requestID)
+	// acquireScript 以 KEYS[2] 读取 Live 租约键并计入上限，必须始终传入。
+	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, scopedLiveKey(scope)}, maxConcurrency, c.slotTTLSeconds, requestID)
 	if err != nil {
 		return false, err
 	}
 	if result == 1 {
-		// 共享槽位无法用 int64 ID 直接索引；用 0 作为共享槽位的占位成员，
-		// 让后台清理仍能发现"有活跃共享键"并按键遍历。
-		c.touchActiveIndexAt(ctx, sharedActiveIndexKey, 0, now+int64(c.slotTTLSeconds))
+		c.touchScopedActiveIndex(ctx, scope, now+int64(c.slotTTLSeconds))
 	}
 	return result == 1, nil
 }
 
+// ReleaseAccountSlotScoped 释放作用域键上的一个槽位，并按真实负载刷新对应的活跃索引。
 func (c *concurrencyCache) ReleaseAccountSlotScoped(ctx context.Context, scope string, requestID string) error {
 	key := scopedSlotKey(scope)
 	if key == "" {
 		return fmt.Errorf("invalid slot scope: %q", scope)
 	}
-	return c.rdb.ZRem(ctx, key, requestID).Err()
+	if err := c.rdb.ZRem(ctx, key, requestID).Err(); err != nil {
+		return err
+	}
+	// 释放后用真实负载刷新索引；若没有槽位和等待计数，会移除索引 member。
+	if accountID, ok := accountIDFromScope(scope); ok {
+		c.refreshAccountActiveIndex(ctx, accountID)
+	} else if group, ok := sharedGroupFromScope(scope); ok {
+		c.refreshSharedActiveIndex(ctx, group)
+	}
+	return nil
 }
 
-// GetScopedLoadBatch 批量读取作用域负载：清理过期成员 + ZCARD + （仅 account: 作用域）等待计数。
-// 返回以 scope 为键的负载信息；等待计数只对独立账号作用域有意义。
+// GetScopedLoadBatch 批量读取作用域负载：清理过期成员 + 槽位数 + Live 租约数 + 等待计数。
+// 独立账号读 wait:account:{id}，共享组读 wait:shared:{group}。任一命令失败都返回错误，
+// 不把读不出来的键当成 0 并发（调度器会据此把流量打过去）。
 func (c *concurrencyCache) GetScopedLoadBatch(ctx context.Context, reqs []service.ScopedConcurrencyRequest) (map[string]*service.AccountLoadInfo, error) {
 	if len(reqs) == 0 {
 		return map[string]*service.AccountLoadInfo{}, nil
@@ -713,11 +835,14 @@ func (c *concurrencyCache) GetScopedLoadBatch(ctx context.Context, reqs []servic
 		return nil, fmt.Errorf("redis TIME: %w", err)
 	}
 	cutoffTime := now.Unix() - int64(c.slotTTLSeconds)
+	liveCutoffTime := now.Unix() - liveLeaseTTLSeconds
 
 	type scopedCmd struct {
-		req      service.ScopedConcurrencyRequest
-		waitCmd  *redis.StringCmd
-		zcardCmd *redis.IntCmd
+		req       service.ScopedConcurrencyRequest
+		cleanCmds []*redis.IntCmd
+		zcardCmd  *redis.IntCmd
+		liveCmd   *redis.IntCmd
+		waitCmd   *redis.StringCmd
 	}
 	cmds := make([]scopedCmd, 0, len(reqs))
 	pipe := c.rdb.Pipeline()
@@ -726,13 +851,16 @@ func (c *concurrencyCache) GetScopedLoadBatch(ctx context.Context, reqs []servic
 		if slotKey == "" {
 			continue
 		}
-		pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
-		cmd := scopedCmd{req: req, zcardCmd: pipe.ZCard(ctx, slotKey)}
-		// 仅独立账号作用域读取等待计数；共享作用域无 per-scope 等待键。
-		if rest, ok := strings.CutPrefix(req.Scope, "account:"); ok {
-			if accountID, convErr := strconv.ParseInt(rest, 10, 64); convErr == nil && accountID > 0 {
-				cmd.waitCmd = pipe.Get(ctx, accountWaitKey(accountID))
-			}
+		liveKey := scopedLiveKey(req.Scope)
+		cmd := scopedCmd{req: req}
+		cmd.cleanCmds = append(cmd.cleanCmds,
+			pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10)),
+			pipe.ZRemRangeByScore(ctx, liveKey, "-inf", strconv.FormatInt(liveCutoffTime, 10)),
+		)
+		cmd.zcardCmd = pipe.ZCard(ctx, slotKey)
+		cmd.liveCmd = pipe.ZCard(ctx, liveKey)
+		if waitKey := scopedWaitKey(req.Scope); waitKey != "" {
+			cmd.waitCmd = pipe.Get(ctx, waitKey)
 		}
 		cmds = append(cmds, cmd)
 	}
@@ -743,7 +871,18 @@ func (c *concurrencyCache) GetScopedLoadBatch(ctx context.Context, reqs []servic
 
 	result := make(map[string]*service.AccountLoadInfo, len(cmds))
 	for _, cmd := range cmds {
-		currentConcurrency := int(cmd.zcardCmd.Val())
+		for _, cleanCmd := range cmd.cleanCmds {
+			if err := cleanCmd.Err(); err != nil {
+				return nil, fmt.Errorf("clean expired slots for scope %q: %w", cmd.req.Scope, err)
+			}
+		}
+		if err := cmd.zcardCmd.Err(); err != nil {
+			return nil, fmt.Errorf("read slot count for scope %q: %w", cmd.req.Scope, err)
+		}
+		if err := cmd.liveCmd.Err(); err != nil {
+			return nil, fmt.Errorf("read live leases for scope %q: %w", cmd.req.Scope, err)
+		}
+		currentConcurrency := int(cmd.zcardCmd.Val() + cmd.liveCmd.Val())
 		waitingCount := 0
 		if cmd.waitCmd != nil {
 			if v, err := cmd.waitCmd.Int(); err == nil && v > 0 {
@@ -763,7 +902,6 @@ func (c *concurrencyCache) GetScopedLoadBatch(ctx context.Context, reqs []servic
 	}
 	return result, nil
 }
-
 func (c *concurrencyCache) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
 	key := accountSlotKey(accountID)
 	// 时间戳在 Lua 脚本内使用 Redis TIME 命令获取
@@ -815,9 +953,8 @@ func (c *concurrencyCache) GetAccountConcurrencyBatch(ctx context.Context, accou
 	return result, nil
 }
 
-// GetScopedConcurrencyBatch 批量读取作用域槽位计数（共享并发展示用）。
-// scopes[accountID] 形如 "account:{id}" 或 "shared:{group}"；清理过期成员后对每个唯一
-// 作用域只发一次 ZCARD，同组账号共享同一份计数。
+// GetScopedConcurrencyBatch 批量读取作用域的当前占用（槽位 + Live 租约），管理端列表展示用。
+// scopes[accountID] 形如 "account:{id}" 或 "shared:{group}"；每个唯一作用域只发一组命令。
 func (c *concurrencyCache) GetScopedConcurrencyBatch(ctx context.Context, scopes map[int64]string) (map[int64]int, error) {
 	if len(scopes) == 0 {
 		return map[int64]int{}, nil
@@ -828,21 +965,26 @@ func (c *concurrencyCache) GetScopedConcurrencyBatch(ctx context.Context, scopes
 		return nil, fmt.Errorf("redis TIME: %w", err)
 	}
 	cutoffTime := now.Unix() - int64(c.slotTTLSeconds)
+	liveCutoffTime := now.Unix() - liveLeaseTTLSeconds
 
-	// 按 scope 去重，同一共享组的所有账号只发一次 ZCARD。
+	type scopedCmd struct {
+		zcardCmd *redis.IntCmd
+		liveCmd  *redis.IntCmd
+	}
 	pipe := c.rdb.Pipeline()
-	zcardByScope := make(map[string]*redis.IntCmd)
+	cmdsByScope := make(map[string]scopedCmd, len(scopes))
 	for _, scope := range scopes {
+		if _, done := cmdsByScope[scope]; done {
+			continue
+		}
 		slotKey := scopedSlotKey(scope)
 		if slotKey == "" {
 			continue
 		}
-		if cmd, ok := zcardByScope[scope]; ok {
-			_ = cmd
-			continue
-		}
+		liveKey := scopedLiveKey(scope)
 		pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
-		zcardByScope[scope] = pipe.ZCard(ctx, slotKey)
+		pipe.ZRemRangeByScore(ctx, liveKey, "-inf", strconv.FormatInt(liveCutoffTime, 10))
+		cmdsByScope[scope] = scopedCmd{zcardCmd: pipe.ZCard(ctx, slotKey), liveCmd: pipe.ZCard(ctx, liveKey)}
 	}
 
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
@@ -851,11 +993,18 @@ func (c *concurrencyCache) GetScopedConcurrencyBatch(ctx context.Context, scopes
 
 	result := make(map[int64]int, len(scopes))
 	for accountID, scope := range scopes {
-		if cmd, ok := zcardByScope[scope]; ok {
-			result[accountID] = int(cmd.Val())
-		} else {
+		cmd, ok := cmdsByScope[scope]
+		if !ok {
 			result[accountID] = 0
+			continue
 		}
+		if err := cmd.zcardCmd.Err(); err != nil {
+			return nil, fmt.Errorf("read slot count for scope %q: %w", scope, err)
+		}
+		if err := cmd.liveCmd.Err(); err != nil {
+			return nil, fmt.Errorf("read live leases for scope %q: %w", scope, err)
+		}
+		result[accountID] = int(cmd.zcardCmd.Val() + cmd.liveCmd.Val())
 	}
 	return result, nil
 }
@@ -1103,6 +1252,53 @@ func (c *concurrencyCache) GetAccountWaitingCount(ctx context.Context, accountID
 	return val, nil
 }
 
+// IncrementSharedWaitCount 递增共享组的等待计数；组内排队数达到 maxWait 后拒绝。
+func (c *concurrencyCache) IncrementSharedWaitCount(ctx context.Context, scope string, maxWait int) (bool, error) {
+	group, ok := sharedGroupFromScope(scope)
+	if !ok {
+		return false, fmt.Errorf("invalid shared slot scope: %q", scope)
+	}
+	result, now, err := runScriptInt64Pair(ctx, c.rdb, incrementAccountWaitScript, []string{sharedWaitKey(group)}, maxWait, c.waitQueueTTLSeconds)
+	if err != nil {
+		return false, err
+	}
+	if result == 1 {
+		// 组级等待队列同样写入共享活跃索引，供负载查询和清理任务使用。
+		c.touchSharedActiveIndexAt(ctx, group, now+int64(c.waitQueueTTLSeconds))
+	}
+	return result == 1, nil
+}
+
+// DecrementSharedWaitCount 递减共享组的等待计数，并在归零后同步活跃索引。
+func (c *concurrencyCache) DecrementSharedWaitCount(ctx context.Context, scope string) error {
+	group, ok := sharedGroupFromScope(scope)
+	if !ok {
+		return fmt.Errorf("invalid shared slot scope: %q", scope)
+	}
+	if _, err := decrementWaitScript.Run(ctx, c.rdb, []string{sharedWaitKey(group)}).Result(); err != nil {
+		return err
+	}
+	// 等待计数归零后索引需要同步删除，避免后台任务反复处理空组。
+	c.refreshSharedActiveIndex(ctx, group)
+	return nil
+}
+
+// GetSharedWaitingCount 返回共享组当前的排队数；没有计数键时视为 0。
+func (c *concurrencyCache) GetSharedWaitingCount(ctx context.Context, scope string) (int, error) {
+	group, ok := sharedGroupFromScope(scope)
+	if !ok {
+		return 0, fmt.Errorf("invalid shared slot scope: %q", scope)
+	}
+	val, err := c.rdb.Get(ctx, sharedWaitKey(group)).Int()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return val, nil
+}
+
 func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []service.AccountWithConcurrency) (map[int64]*service.AccountLoadInfo, error) {
 	if len(accounts) == 0 {
 		return map[int64]*service.AccountLoadInfo{}, nil
@@ -1249,7 +1445,54 @@ func (c *concurrencyCache) CleanupExpiredAccountSlotKeys(ctx context.Context) er
 	if err := c.reconcileExpiredIndexCandidates(ctx, accountSlotIndex); err != nil {
 		return err
 	}
-	return c.reconcileExpiredIndexCandidates(ctx, userSlotIndex)
+	if err := c.reconcileExpiredIndexCandidates(ctx, userSlotIndex); err != nil {
+		return err
+	}
+	return c.reconcileExpiredSharedIndexCandidates(ctx)
+}
+
+// reconcileExpiredSharedIndexCandidates 处理共享组索引里 score 已过期的 member：
+// 槽位与等待数都为空则移除，否则按真实负载续期。
+func (c *concurrencyCache) reconcileExpiredSharedIndexCandidates(ctx context.Context) error {
+	now, err := c.redisUnixSeconds(ctx)
+	if err != nil {
+		return err
+	}
+	members, err := c.rdb.ZRangeArgs(ctx, redis.ZRangeArgs{
+		Key:     sharedActiveIndexKey,
+		Start:   "-inf",
+		Stop:    strconv.FormatInt(now, 10),
+		ByScore: true,
+		Count:   activeIndexCleanupBatchSize,
+	}).Result()
+	if err != nil {
+		return fmt.Errorf("read expired index %s: %w", sharedActiveIndexKey, err)
+	}
+
+	refreshed := make([]redis.Z, 0, len(members))
+	staleMembers := make([]string, 0)
+	for _, group := range members {
+		load, err := c.readActiveLoadForKey(ctx, 0, sharedSlotKey(group), sharedWaitKey(group), now)
+		if err != nil {
+			return err
+		}
+		// 真实槽位和等待数都为空，说明这个索引 member 已经完成使命。
+		if load.slotCount == 0 && load.waitCount <= 0 {
+			staleMembers = append(staleMembers, group)
+			continue
+		}
+		refreshed = append(refreshed, redis.Z{
+			Score:  float64(now + int64(c.activeIndexTTL(load.slotCount, load.waitCount))),
+			Member: group,
+		})
+	}
+	if len(refreshed) > 0 {
+		if err := c.rdb.ZAdd(ctx, sharedActiveIndexKey, refreshed...).Err(); err != nil {
+			logger.LegacyPrintf("repository.concurrency", "Warning: refresh %d active index members in %s failed: %v", len(refreshed), sharedActiveIndexKey, err)
+		}
+	}
+	c.removeActiveIndexMembers(ctx, sharedActiveIndexKey, staleMembers)
+	return nil
 }
 
 // reconcileExpiredIndexCandidates 处理单个活跃索引中 score 已到期的候选：
@@ -1324,7 +1567,52 @@ func (c *concurrencyCache) CleanupStaleProcessSlots(ctx context.Context, activeR
 	if err != nil {
 		return err
 	}
-	return c.cleanupStaleProcessSlotsForIndex(ctx, userSlotIndex, userMembers, activeRequestPrefix, now)
+	if err := c.cleanupStaleProcessSlotsForIndex(ctx, userSlotIndex, userMembers, activeRequestPrefix, now); err != nil {
+		return err
+	}
+
+	sharedGroups, err := c.allIndexMembers(ctx, sharedActiveIndexKey)
+	if err != nil {
+		return err
+	}
+	return c.cleanupStaleProcessSlotsForSharedGroups(ctx, sharedGroups, activeRequestPrefix, now)
+}
+
+// cleanupStaleProcessSlotsForSharedGroups 对活跃索引里的共享组做进程前缀清理：
+// 非当前进程的槽位成员被脚本移除，死进程的等待计数直接删除，索引按剩余负载续期或移除。
+func (c *concurrencyCache) cleanupStaleProcessSlotsForSharedGroups(ctx context.Context, groups []string, activeRequestPrefix string, now int64) error {
+	staleMembers := make([]string, 0)
+	refreshed := make([]redis.Z, 0)
+	for _, group := range groups {
+		if group == "" {
+			staleMembers = append(staleMembers, group)
+			continue
+		}
+		slotKey := sharedSlotKey(group)
+		_, remaining, err := runScriptInt64Pair(ctx, c.rdb, startupCleanupSlotScript, []string{slotKey}, activeRequestPrefix, c.slotTTLSeconds)
+		if err != nil {
+			return fmt.Errorf("cleanup stale process slots %s: %w", slotKey, err)
+		}
+		// 等待计数属于已死进程，直接删除；剩余槽位（当前进程前缀）决定索引 member 去留。
+		if err := c.rdb.Del(ctx, sharedWaitKey(group)).Err(); err != nil {
+			return fmt.Errorf("delete stale wait key %s: %w", sharedWaitKey(group), err)
+		}
+		if remaining > 0 {
+			refreshed = append(refreshed, redis.Z{
+				Score:  float64(now + int64(c.slotTTLSeconds)),
+				Member: group,
+			})
+		} else {
+			staleMembers = append(staleMembers, group)
+		}
+	}
+	if len(refreshed) > 0 {
+		if err := c.rdb.ZAdd(ctx, sharedActiveIndexKey, refreshed...).Err(); err != nil {
+			logger.LegacyPrintf("repository.concurrency", "Warning: refresh %d active index members in %s failed: %v", len(refreshed), sharedActiveIndexKey, err)
+		}
+	}
+	c.removeActiveIndexMembers(ctx, sharedActiveIndexKey, staleMembers)
+	return nil
 }
 
 // sweepLegacyWaitKeysOnce 一次性清扫活跃索引机制上线前遗留的等待计数键。
