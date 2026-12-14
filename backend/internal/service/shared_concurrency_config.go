@@ -22,7 +22,8 @@ var sharedConcurrencyGroupNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0
 
 // SanitizeSharedConcurrencyExtra 规范化并校验 extra 中的共享并发字段（原地修改）：
 //
-//   - 未携带 shared_concurrency_group：不改动；
+//   - 未携带 shared_concurrency_group：未同时携带 shared_concurrency_limit 时不改动；
+//     若单独携带 shared_concurrency_limit 则返回 400（防止 JSONB 合并写入绕过范围与同组一致性校验）；
 //   - 组名为空白字符串：视为显式关闭，保留 "" 作为清除标记，由存储层删除两个键
 //     （合并写入的路径若在这里把键删掉，关闭意图就永远到不了数据库）；
 //   - 组名非空：必须满足字符集要求，并携带 1..10000 的整数上限，否则返回 400。
@@ -34,6 +35,10 @@ func SanitizeSharedConcurrencyExtra(extra map[string]any) error {
 	}
 	raw, ok := extra[sharedConcurrencyExtraGroup]
 	if !ok {
+		if _, hasLimit := extra[sharedConcurrencyExtraLimit]; hasLimit {
+			return infraerrors.BadRequest("INVALID_SHARED_CONCURRENCY_LIMIT",
+				"shared_concurrency_limit cannot be set without shared_concurrency_group")
+		}
 		return nil
 	}
 	group, isString := raw.(string)

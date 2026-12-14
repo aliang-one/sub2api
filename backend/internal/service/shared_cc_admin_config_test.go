@@ -22,10 +22,10 @@ func isBadRequest(t *testing.T, err error) {
 // 空字符串是显式关闭的清除标记（原实现会把它连同上限一起删掉，导致 merge 路径永远关不掉，
 // 而 limit=0 又被静默钳成 1）。
 func TestSanitizeSharedConcurrencyExtra(t *testing.T) {
-	t.Run("未携带 group-不改动", func(t *testing.T) {
-		extra := map[string]any{"base_rpm": 5, "shared_concurrency_limit": 9}
+	t.Run("未携带共享并发字段-不改动", func(t *testing.T) {
+		extra := map[string]any{"base_rpm": 5}
 		require.NoError(t, SanitizeSharedConcurrencyExtra(extra))
-		require.Equal(t, map[string]any{"base_rpm": 5, "shared_concurrency_limit": 9}, extra)
+		require.Equal(t, map[string]any{"base_rpm": 5}, extra)
 	})
 
 	t.Run("开启-组名去空白、上限转整数", func(t *testing.T) {
