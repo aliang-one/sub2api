@@ -1951,9 +1951,9 @@
             data-testid="edit-shared-concurrency-group"
             :placeholder="t('admin.accounts.sharedConcurrency.groupPlaceholder')" />
           <label class="input-label mt-2">{{ t('admin.accounts.sharedConcurrency.limit') }}</label>
-          <input v-model.number="sharedConcurrencyLimit" type="number" min="1" class="input"
+          <input v-model.number="sharedConcurrencyLimit" type="number" min="1" max="10000" class="input"
             data-testid="edit-shared-concurrency-limit"
-            @input="sharedConcurrencyLimit = Math.max(1, Math.floor(sharedConcurrencyLimit || 1))" />
+            @input="sharedConcurrencyLimit = normalizeSharedConcurrencyLimitInput(sharedConcurrencyLimit)" />
           <p class="input-hint">{{ t('admin.accounts.sharedConcurrency.hint') }}</p>
         </div>
         <div>
@@ -3522,6 +3522,7 @@ import { supportsAccountQuota } from '@/utils/accountQuota'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
 import {
+  normalizeSharedConcurrencyLimitInput,
   readSharedConcurrencyInput,
   validateSharedConcurrencyInput,
   withSharedConcurrencyExtra,

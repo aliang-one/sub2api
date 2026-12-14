@@ -120,10 +120,23 @@ describe('EditAccountModal shared concurrency validation', () => {
     wrapper.unmount()
   })
 
-  it('blocks saving when the limit is missing instead of silently dropping shared concurrency', async () => {
+  it('blocks saving when the limit is cleared through the input instead of silently dropping shared concurrency', async () => {
     const wrapper = mountModal(buildAccount({ shared_concurrency_group: 'pool-a', shared_concurrency_limit: '4' }))
-    // 勾选态已从 extra 回填；把上限清掉模拟"勾选但上限不是正整数"。
-    ;(wrapper.vm as any).sharedConcurrencyLimit = null
+    const limit = wrapper.get('[data-testid="edit-shared-concurrency-limit"]')
+    await limit.setValue('')
+    // 清空后输入框保持为空：是否合法交给提交时的校验，而不是在输入阶段悄悄钳成 1。
+    expect((limit.element as HTMLInputElement).value).toBe('')
+    await submit(wrapper)
+
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('admin.accounts.sharedConcurrency.validation.limitRequired')
+    wrapper.unmount()
+  })
+
+  it('blocks saving when shared concurrency is enabled on an unconfigured account without a limit', async () => {
+    const wrapper = mountModal()
+    await wrapper.get('[data-testid="edit-shared-concurrency-enabled"]').setValue(true)
+    await wrapper.get('[data-testid="edit-shared-concurrency-group"]').setValue('pool-a')
     await submit(wrapper)
 
     expect(updateAccountMock).not.toHaveBeenCalled()

@@ -209,6 +209,27 @@ describe('CreateAccountModal shared concurrency', () => {
     wrapper.unmount()
   })
 
+  it('lets the admin clear the limit and type a new one without the field snapping back to 1', async () => {
+    const wrapper = await openAnthropicApiKeyForm('retype limit')
+    await fillSharedConcurrency(wrapper, { group: 'pool-a', limit: '5' })
+    const limit = wrapper.get('[data-testid="create-shared-concurrency-limit"]')
+    expect(limit.attributes('max')).toBe('10000')
+
+    await limit.setValue('')
+    expect((limit.element as HTMLInputElement).value).toBe('')
+    // 模拟在清空后的输入框里继续敲 "20"
+    await limit.setValue(`${(limit.element as HTMLInputElement).value}2`)
+    await limit.setValue(`${(limit.element as HTMLInputElement).value}0`)
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createAccountMock.mock.calls[0]?.[0]?.extra).toMatchObject({
+      shared_concurrency_group: 'pool-a',
+      shared_concurrency_limit: 20,
+    })
+    wrapper.unmount()
+  })
+
   it('does not write shared keys when the checkbox is left unchecked', async () => {
     const wrapper = await openAnthropicApiKeyForm('plain api key')
     await wrapper.get('form#create-account-form').trigger('submit.prevent')

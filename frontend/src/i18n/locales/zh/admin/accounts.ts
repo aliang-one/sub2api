@@ -1287,8 +1287,8 @@ export default {
         validation: {
           groupRequired: '请填写共享并发组名称',
           groupInvalid: '共享并发组名称须以字母或数字开头，只能包含字母、数字、下划线、点和短横线，且不超过 64 个字符',
-          limitRequired: '请填写共享并发上限（不小于 1 的整数）',
-          limitInvalid: '共享并发上限必须是不小于 1 的整数',
+          limitRequired: '请填写共享并发上限（1 到 10000 的整数）',
+          limitInvalid: '共享并发上限必须是 1 到 10000 的整数',
         },
       },
       priority: '优先级',

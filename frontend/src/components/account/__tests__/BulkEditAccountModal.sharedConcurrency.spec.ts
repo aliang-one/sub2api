@@ -101,6 +101,23 @@ describe('BulkEditAccountModal shared concurrency', () => {
     })
   })
 
+  it('上限输入框：上限为 10000，清空后保持为空并交给提交校验', async () => {
+    const wrapper = mountModal()
+
+    await wrapper.get('#bulk-edit-shared-concurrency-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-shared-concurrency-group').setValue('pool-a')
+    const limit = wrapper.get('#bulk-edit-shared-concurrency-limit')
+    expect(limit.attributes('max')).toBe('10000')
+    await limit.setValue('20000')
+    expect((limit.element as HTMLInputElement).value).toBe('10000')
+    await limit.setValue('')
+    expect((limit.element as HTMLInputElement).value).toBe('')
+    await submit(wrapper)
+
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.accounts.sharedConcurrency.validation.limitRequired')
+  })
+
   it('勾选但组名留空：显式发送空组名，批量关闭所选账号的共享并发', async () => {
     const wrapper = mountModal()
 

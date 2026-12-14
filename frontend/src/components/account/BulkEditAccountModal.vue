@@ -807,10 +807,11 @@
               id="bulk-edit-shared-concurrency-limit"
               type="number"
               min="1"
+              max="10000"
               class="input"
               :placeholder="t('admin.accounts.sharedConcurrency.limit')"
               aria-labelledby="bulk-edit-shared-concurrency-label"
-              @input="sharedConcurrencyLimit = Math.max(1, Math.floor(sharedConcurrencyLimit || 1))"
+              @input="sharedConcurrencyLimit = normalizeSharedConcurrencyLimitInput(sharedConcurrencyLimit)"
             />
             <p class="input-hint">{{ t('admin.accounts.sharedConcurrency.bulkEnabledHint') }}</p>
           </div>
@@ -1616,7 +1617,10 @@ import {
   resolveOpenAIWSModeHintKey
 } from '@/utils/openaiWsMode'
 import type { OpenAIWSMode } from '@/utils/openaiWsMode'
-import { buildSharedConcurrencyBulkExtra } from '@/components/account/sharedConcurrency'
+import {
+  buildSharedConcurrencyBulkExtra,
+  normalizeSharedConcurrencyLimitInput
+} from '@/components/account/sharedConcurrency'
 interface Props {
   show: boolean
   accountIds: number[]

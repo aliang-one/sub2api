@@ -1175,8 +1175,8 @@ export default {
         validation: {
           groupRequired: 'Please enter a shared concurrency group name',
           groupInvalid: 'Group names must start with a letter or digit, may only contain letters, digits, underscore, dot and dash, and are at most 64 characters long',
-          limitRequired: 'Please enter a shared concurrency limit (an integer of at least 1)',
-          limitInvalid: 'Shared concurrency limit must be an integer of at least 1',
+          limitRequired: 'Please enter a shared concurrency limit (an integer from 1 to 10000)',
+          limitInvalid: 'Shared concurrency limit must be an integer from 1 to 10000',
         },
       },
       priority: 'Priority',

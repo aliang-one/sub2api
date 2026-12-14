@@ -46,6 +46,17 @@ export function parseSharedConcurrencyLimit(raw: unknown): number | null {
   return value
 }
 
+/**
+ * 上限输入框每次输入后的归一：留空就保持留空（否则清空后想输 20 会变成 120），
+ * 是否合法交给提交时的校验；非空则向下取整并限制在后端接受的 1..10000。
+ */
+export function normalizeSharedConcurrencyLimitInput(raw: unknown): number | null {
+  if (raw == null || (typeof raw === 'string' && raw.trim() === '')) return null
+  const value = Number(raw)
+  if (!Number.isFinite(value)) return null
+  return Math.min(Math.max(1, Math.floor(value)), SHARED_CONCURRENCY_MAX_LIMIT)
+}
+
 /** 从账号 extra 读出共享并发状态；只有组名与上限都合法时才算开启。 */
 export function readSharedConcurrencyInput(extra: unknown): ResolvedSharedConcurrencyInput {
   const record = (extra && typeof extra === 'object' ? extra : {}) as Record<string, unknown>

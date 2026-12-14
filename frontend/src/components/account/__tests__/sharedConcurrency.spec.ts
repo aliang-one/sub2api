@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   SHARED_CONCURRENCY_GROUP_PATTERN,
   buildSharedConcurrencyBulkExtra,
+  normalizeSharedConcurrencyLimitInput,
   parseSharedConcurrencyLimit,
   readSharedConcurrencyInput,
   validateSharedConcurrencyInput,
@@ -171,5 +172,23 @@ describe('buildSharedConcurrencyBulkExtra', () => {
     expect(buildSharedConcurrencyBulkExtra(enabled('pool-a', null))).toEqual({ extra: {}, error: 'limitRequired' })
     expect(buildSharedConcurrencyBulkExtra(enabled('pool-a', 0))).toEqual({ extra: {}, error: 'limitInvalid' })
     expect(buildSharedConcurrencyBulkExtra(enabled('-pool', 4))).toEqual({ extra: {}, error: 'groupInvalid' })
+  })
+})
+
+describe('normalizeSharedConcurrencyLimitInput', () => {
+  it('keeps an emptied field empty so the admin can clear it and type a new value', () => {
+    expect(normalizeSharedConcurrencyLimitInput('')).toBeNull()
+    expect(normalizeSharedConcurrencyLimitInput('   ')).toBeNull()
+    expect(normalizeSharedConcurrencyLimitInput(null)).toBeNull()
+    expect(normalizeSharedConcurrencyLimitInput(undefined)).toBeNull()
+  })
+
+  it('floors decimals and clamps to the range the backend accepts (1..10000)', () => {
+    expect(normalizeSharedConcurrencyLimitInput('7')).toBe(7)
+    expect(normalizeSharedConcurrencyLimitInput(2.9)).toBe(2)
+    expect(normalizeSharedConcurrencyLimitInput(0)).toBe(1)
+    expect(normalizeSharedConcurrencyLimitInput(-5)).toBe(1)
+    expect(normalizeSharedConcurrencyLimitInput(10000)).toBe(10000)
+    expect(normalizeSharedConcurrencyLimitInput(20000)).toBe(10000)
   })
 })
