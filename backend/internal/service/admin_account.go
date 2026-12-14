@@ -478,10 +478,21 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	return account, nil
 }
 
+// dropSharedConcurrencyClearMarker 在整体写入 extra 的路径（创建、整体更新）上移除清除标记：
+// "" 只对按键合并的路径有意义，整写路径直接不带这两个键即可。
+func dropSharedConcurrencyClearMarker(extra map[string]any) {
+	if SharedConcurrencyClearRequested(extra) {
+		delete(extra, sharedConcurrencyExtraGroup)
+		delete(extra, sharedConcurrencyExtraLimit)
+	}
+}
+
 func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error) {
 	if err := SanitizeSharedConcurrencyExtra(input.Extra); err != nil {
 		return nil, err
 	}
+	// 创建是整体写入：空白组名被归一成 ""（合并写入路径的清除标记）后没有可清除的对象，不能落库。
+	dropSharedConcurrencyClearMarker(input.Extra)
 	if err := validateSharedConcurrencyGroupLimit(ctx, s.accountRepo, nil, input.Extra); err != nil {
 		return nil, err
 	}
@@ -727,10 +738,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			}
 		}
 		// 整体替换 extra：空字符串是显式关闭共享并发的清除标记，不能落库。
-		if SharedConcurrencyClearRequested(normalizedExtra) {
-			delete(normalizedExtra, sharedConcurrencyExtraGroup)
-			delete(normalizedExtra, sharedConcurrencyExtraLimit)
-		}
+		dropSharedConcurrencyClearMarker(normalizedExtra)
 		normalizedExtra = prepareCodexFingerprintExtraForUpdate(account, normalizedExtra)
 		account.Extra = normalizedExtra
 		if account.Platform == PlatformAntigravity && wasOveragesEnabled && !account.IsOveragesEnabled() {
