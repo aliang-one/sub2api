@@ -253,18 +253,33 @@ func TestConcurrencyCache_LiveLease_SharedScopeCountsTowardGroupLimit(t *testing
 	require.True(t, ok, "租约释放后组容量恢复")
 }
 
-// 作用域为空（部署前保存的 live 记录）或独立账号作用域：租约仍按账号维护。
+// 作用域为空（部署前保存的 live 记录）或独立账号作用域：租约仍按账号维护，
+// 持租期间必须落在账号级 Live 键、计入账号级并发上限，且不写任何共享组 Live 键。
 func TestConcurrencyCache_LiveLease_LegacyScopeStaysPerAccount(t *testing.T) {
 	cache, _ := newSharedConcurrencyTestCache(t)
 	ctx := context.Background()
 
 	for _, scope := range []string{"", "account:7"} {
-		acquired, err := cache.AcquireLiveLease(ctx, 7, 1, 100, 0, 200, "lease-"+scope, false, scope)
+		leaseID := "lease-" + scope
+		acquired, err := cache.AcquireLiveLease(ctx, 7, 1, 100, 0, 200, leaseID, false, scope)
 		require.NoError(t, err)
 		require.True(t, acquired, scope)
-		require.NoError(t, cache.ReleaseLiveLease(ctx, 7, 100, 200, "lease-"+scope, scope))
+
+		require.Equal(t, int64(1), cache.rdb.ZCard(ctx, liveAccountSlotKeyPrefix+"7").Val(), "租约应落在账号级 Live 键: %q", scope)
+		ok, err := cache.AcquireAccountSlot(ctx, 7, 1, "check-"+scope)
+		require.NoError(t, err)
+		require.False(t, ok, "Live 租约应计入账号级并发上限: %q", scope)
+		require.Empty(t, cache.rdb.Keys(ctx, liveSharedSlotKeyPrefix+"*").Val(), "不应写入任何共享组 Live 键: %q", scope)
+
+		refreshed, err := cache.RefreshLiveLease(ctx, 7, 100, 200, leaseID, scope)
+		require.NoError(t, err)
+		require.True(t, refreshed, scope)
+		require.Equal(t, int64(1), cache.rdb.ZCard(ctx, liveAccountSlotKeyPrefix+"7").Val(), scope)
+
+		require.NoError(t, cache.ReleaseLiveLease(ctx, 7, 100, 200, leaseID, scope))
+		require.Equal(t, int64(0), cache.rdb.ZCard(ctx, liveAccountSlotKeyPrefix+"7").Val(), "释放后账号级 Live 键应清空: %q", scope)
+		require.Empty(t, cache.rdb.Keys(ctx, liveSharedSlotKeyPrefix+"*").Val(), scope)
 	}
-	require.Equal(t, int64(0), cache.rdb.Exists(ctx, liveSharedSlotKeyPrefix).Val())
 }
 
 // Live 记录持久化槽位作用域：刷新与释放租约时要落回同一个键。
