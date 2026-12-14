@@ -1184,6 +1184,9 @@ func (r *accountRepository) ListOpsAccountsForStats(ctx context.Context, platfor
 		q = q.Where(dbaccount.HasAccountGroupsWith(dbaccountgroup.GroupIDEQ(*groupIDFilter)))
 	}
 
+	// extra 必须带上：共享并发组的配置（shared_concurrency_group / limit）存在 extra 里，
+	// 投影缺了它，成员在实时并发统计里就会被当成独立账号——容量显示成各自的并发数，
+	// 分组汇总也不再按组去重。
 	accounts, err := q.
 		Select(
 			dbaccount.FieldID,
@@ -1194,6 +1197,7 @@ func (r *accountRepository) ListOpsAccountsForStats(ctx context.Context, platfor
 			dbaccount.FieldStatus,
 			dbaccount.FieldErrorMessage,
 			dbaccount.FieldSchedulable,
+			dbaccount.FieldExtra,
 			dbaccount.FieldRateLimitResetAt,
 			dbaccount.FieldOverloadUntil,
 			dbaccount.FieldTempUnschedulableUntil,
